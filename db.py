@@ -1,8 +1,12 @@
-"""SQLite storage for listings, events, RSVPs and group settings."""
+"""SQLite storage for listings, events, RSVPs and group settings.
+
+Set DB_PATH env var to store the database elsewhere (e.g. a cloud volume).
+"""
+import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "tcgbot.db"
+DB_PATH = Path(os.environ.get("DB_PATH", Path(__file__).parent / "tcgbot.db"))
 
 
 def get_conn() -> sqlite3.Connection:

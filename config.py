@@ -1,5 +1,9 @@
-"""Loads config.json (bot token + timezone). Creates a template on first run."""
+"""Loads config from env vars (cloud) or config.json (local PC).
+
+Env vars take priority: BOT_TOKEN, TIMEZONE (optional, default Asia/Singapore).
+"""
 import json
+import os
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,6 +19,12 @@ DEFAULT_CONFIG = {
 
 
 def load_config() -> dict:
+    if os.environ.get("BOT_TOKEN"):
+        return {
+            "bot_token": os.environ["BOT_TOKEN"],
+            "timezone": os.environ.get("TIMEZONE", "Asia/Singapore"),
+        }
+
     if not CONFIG_PATH.exists():
         CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
         print(f"Created {CONFIG_PATH}.")

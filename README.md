@@ -85,5 +85,20 @@ and survive bot restarts.
 
 ## Data
 
-Everything is stored in `tcgbot.db` (SQLite) next to the bot. Back that file up
-if you move to another machine. `config.json` holds your bot token — don't share it.
+Everything is stored in `tcgbot.db` (SQLite) next to the bot (or at `DB_PATH` if set).
+Back that file up if you move to another machine. `config.json` holds your bot token —
+don't share it, and never commit it.
+
+## Cloud deploy (Railway)
+
+The bot reads env vars when present, so no config.json is needed in the cloud:
+
+- `BOT_TOKEN` — the bot token (required)
+- `TIMEZONE` — optional, defaults to `Asia/Singapore`
+- `DB_PATH` — set to `/data/tcgbot.db` with a volume mounted at `/data` so the
+  database survives redeploys
+
+Steps: create a Railway project from this GitHub repo → add a **volume** mounted at
+`/data` → set the variables above → deploy. The `Procfile` makes it run as a worker.
+Every push to `master` auto-redeploys. **Run only one instance at a time** — two
+copies polling the same token conflict (stop the local PC bot once cloud is live).
