@@ -1,0 +1,10 @@
+# secrets — never commit the real bot token
+config.json
+
+# live data (member listings, claims, RSVPs)
+tcgbot.db
+
+# python
+venv/
+__pycache__/
+*.pyc

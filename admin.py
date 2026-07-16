@@ -1,0 +1,338 @@
+"""Group admin tools: /setup, welcome + verification for new members, rules, anti-link."""
+from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import db
+from helpers import esc, is_group_admin, mention, topic_kwargs
+
+TOPIC_KEYS = {
+    "claimsales": "admin-only claim sales — members reply 'claim' (your Claim Sales topic)",
+    "sell": "member WTS /sell listings (a members' sales topic, if you have one)",
+    "buy": "/buy looking-to-buy posts (e.g. your Buy topic)",
+    "trade": "/trade listings (e.g. your Trades topic)",
+    "welcome": "welcome messages & member verification (e.g. your Welcome topic)",
+    "events": "events, RSVP posts & reminders (e.g. your Announcement topic)",
+    "giveaway": "giveaways & winner announcements (e.g. your Giveaway topic)",
+}
+
+DEFAULT_WELCOME = (
+    "Welcome to the group, {name}! 🎉\n"
+    "Send /rules to see the group rules, and message me privately to "
+    "post cards for sale or trade."
+)
+DEFAULT_RULES = (
+    "1. Be respectful.\n"
+    "2. Card conditions must be stated honestly in listings.\n"
+    "3. Deals are between buyer and seller — inspect before paying.\n"
+    "4. No scalping or off-topic ads."
+)
+
+
+# ---------- setup ----------
+
+async def setup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Run /setup inside your TCG group.")
+        return
+    member = await chat.get_member(update.effective_user.id)
+    if member.status not in ("administrator", "creator"):
+        await update.message.reply_text("Only a group admin can run /setup.")
+        return
+
+    db.set_setting("group_chat_id", chat.id)
+    db.set_setting("owner_id", update.effective_user.id)
+    await update.message.reply_text(
+        "✅ This group is now linked!\n\n"
+        "Members can message me privately to use /sell and /trade.\n"
+        "Admins can use /newevent, /setrules, /setwelcome, /verify on, /antilink on.\n\n"
+        "Tip: make me a group admin so I can pin events, verify new members, "
+        "and remove spam."
+    )
+
+
+async def settopic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send `/settopic <key>` inside a topic to route that kind of post there."""
+    group_id = db.get_group_id()
+    chat = update.effective_chat
+
+    usage = "\n".join(f"• /settopic {k} — {v}" for k, v in TOPIC_KEYS.items())
+
+    if group_id is None or chat.id != group_id:
+        await update.message.reply_text(
+            f"Run /settopic inside your linked group, in the topic you're assigning:\n{usage}"
+        )
+        return
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can assign topics.")
+        return
+
+    if not context.args:
+        lines = []
+        for key in TOPIC_KEYS:
+            val = db.get_setting(f"topic_{key}")
+            lines.append(f"• {key}: {'✅ set' if val else '— General'}")
+        await update.message.reply_text(
+            "Current topic assignments:\n" + "\n".join(lines) + f"\n\nUsage:\n{usage}"
+        )
+        return
+
+    key = context.args[0].lower()
+    if key not in TOPIC_KEYS:
+        await update.message.reply_text(f"Unknown type '{key}'. Options:\n{usage}")
+        return
+
+    if len(context.args) > 1 and context.args[1].lower() == "off":
+        db.set_setting(f"topic_{key}", "")
+        await update.message.reply_text(f"'{key}' posts will go to General now.")
+        return
+
+    thread_id = update.message.message_thread_id
+    if thread_id is None:
+        db.set_setting(f"topic_{key}", "")
+        await update.message.reply_text(
+            f"This is the General topic, so '{key}' posts will go to General.\n"
+            f"To use a specific topic, send /settopic {key} inside that topic."
+        )
+    else:
+        db.set_setting(f"topic_{key}", thread_id)
+        await update.message.reply_text(
+            f"✅ Done — {TOPIC_KEYS[key].split(' (')[0]} will be posted in this topic."
+        )
+
+
+async def setmarketplace_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Legacy: sets both sell and trade to the current topic."""
+    await update.message.reply_text(
+        "Tip: /setmarketplace is replaced by /settopic — e.g. send /settopic sell in "
+        "your Claim Sales topic, /settopic trade in Trades, /settopic buy in Buy."
+    )
+
+
+# ---------- new member welcome / verification ----------
+
+async def _send_welcome_msg(context, group_id, text, keyboard=None):
+    """Posts to the assigned Welcome topic (or General if none set)."""
+    return await context.bot.send_message(
+        group_id, text, parse_mode=ParseMode.HTML, reply_markup=keyboard,
+        **topic_kwargs("welcome"),
+    )
+
+
+async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    group_id = db.get_group_id()
+    if group_id is None or update.effective_chat.id != group_id:
+        return
+    verify_on = db.get_setting("verify", "off") == "on"
+
+    for user in update.message.new_chat_members:
+        if user.is_bot:
+            continue
+        name = mention(user.id, user.full_name)
+
+        if verify_on:
+            restricted = True
+            try:
+                await context.bot.restrict_chat_member(
+                    group_id, user.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                )
+            except Exception:
+                restricted = False  # bot isn't admin; fall back to plain welcome
+
+            if restricted:
+                keyboard = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("✅ I'm human — let me in!",
+                                           callback_data=f"verify:{user.id}")]]
+                )
+                await _send_welcome_msg(
+                    context, group_id,
+                    f"Welcome {name}! Tap the button below to unlock chatting. 🔓",
+                    keyboard,
+                )
+                continue
+
+        welcome = db.get_setting("welcome", DEFAULT_WELCOME)
+        await _send_welcome_msg(context, group_id, welcome.replace("{name}", name))
+
+
+async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    target_id = int(query.data.split(":")[1])
+    if query.from_user.id != target_id:
+        await query.answer("This button isn't for you 🙂", show_alert=True)
+        return
+
+    group_id = db.get_group_id()
+    try:
+        await context.bot.restrict_chat_member(
+            group_id, target_id, permissions=ChatPermissions.all_permissions()
+        )
+    except Exception:
+        pass
+    await query.answer("Welcome in!")
+
+    welcome = db.get_setting("welcome", DEFAULT_WELCOME)
+    name = mention(query.from_user.id, query.from_user.full_name)
+    await query.edit_message_text(
+        welcome.replace("{name}", name), parse_mode=ParseMode.HTML
+    )
+
+
+# ---------- rules / welcome text ----------
+
+async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rules = db.get_setting("rules", DEFAULT_RULES)
+    await update.message.reply_text(f"📜 <b>Group rules</b>\n{esc(rules)}",
+                                    parse_mode=ParseMode.HTML)
+
+
+async def setrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can change the rules.")
+        return
+    text = update.message.text.partition(" ")[2].strip()
+    if not text:
+        await update.message.reply_text("Usage: /setrules <the rules text>")
+        return
+    db.set_setting("rules", text)
+    await update.message.reply_text("Rules updated ✅")
+
+
+async def setwelcome_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can change the welcome message.")
+        return
+    text = update.message.text.partition(" ")[2].strip()
+    if not text:
+        await update.message.reply_text(
+            "Usage: /setwelcome <text>  — use {name} where the member's name should go."
+        )
+        return
+    db.set_setting("welcome", text)
+    await update.message.reply_text("Welcome message updated ✅")
+
+
+# ---------- toggles ----------
+
+async def _toggle(update, context, key: str, label: str, default: str = "off"):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Admins only.")
+        return
+    arg = (context.args[0].lower() if context.args else "")
+    if arg not in ("on", "off"):
+        current = db.get_setting(key, default)
+        await update.message.reply_text(f"{label} is currently {current}. Usage: /{key} on|off")
+        return
+    db.set_setting(key, arg)
+    await update.message.reply_text(f"{label} turned {arg} ✅")
+
+
+async def verify_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _toggle(update, context, "verify", "New-member verification")
+
+
+async def antilink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _toggle(update, context, "antilink", "Invite-link filter")
+
+
+async def autolist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _toggle(update, context, "autolist",
+                  "Auto-capture of posts in marketplace topics", default="on")
+
+
+async def claimsonly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _toggle(update, context, "claimsonly",
+                  "Claims-only mode in the sell topic (admins post, members reply claim)",
+                  default="on")
+
+
+async def setpayment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can set payment instructions.")
+        return
+    text = update.message.text.partition(" ")[2].strip()
+    if not text:
+        current = db.get_setting("payment", "(not set)")
+        await update.message.reply_text(
+            f"Current payment instructions:\n{current}\n\n"
+            f"Usage: /setpayment PayNow 91234567 (John) — include reference & listing #"
+        )
+        return
+    db.set_setting("payment", text)
+    await update.message.reply_text("Payment instructions updated ✅")
+
+
+async def reopen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can reopen listings.")
+        return
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /reopen 12  (makes a claimed/closed listing open again)")
+        return
+    listing_id = int(context.args[0])
+    if db.reopen_listing(listing_id):
+        await update.message.reply_text(
+            f"Listing #{listing_id} is open again ✅ (claim released)"
+        )
+    else:
+        await update.message.reply_text(f"No claimed or closed listing #{listing_id} found.")
+
+
+# ---------- anti invite-link spam ----------
+
+async def link_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    group_id = db.get_group_id()
+    msg = update.effective_message
+    if (
+        group_id is None
+        or update.effective_chat.id != group_id
+        or db.get_setting("antilink", "off") != "on"
+        or msg is None
+    ):
+        return
+    text = (msg.text or msg.caption or "").lower()
+    if "t.me/joinchat" not in text and "t.me/+" not in text:
+        return
+    if await is_group_admin(context, update.effective_user.id):
+        return
+    try:
+        await msg.delete()
+        await context.bot.send_message(
+            group_id,
+            f"🧹 Removed an invite link from {mention(update.effective_user.id, update.effective_user.full_name)}.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass  # needs delete permission; ignore if not admin
+
+
+def register(application):
+    application.add_handler(CommandHandler("setup", setup_cmd))
+    application.add_handler(CommandHandler("settopic", settopic_cmd))
+    application.add_handler(CommandHandler("setmarketplace", setmarketplace_cmd))
+    application.add_handler(CommandHandler("rules", rules_cmd))
+    application.add_handler(CommandHandler("setrules", setrules_cmd))
+    application.add_handler(CommandHandler("setwelcome", setwelcome_cmd))
+    application.add_handler(CommandHandler("verify", verify_cmd))
+    application.add_handler(CommandHandler("antilink", antilink_cmd))
+    application.add_handler(CommandHandler("autolist", autolist_cmd))
+    application.add_handler(CommandHandler("claimsonly", claimsonly_cmd))
+    application.add_handler(CommandHandler("setpayment", setpayment_cmd))
+    application.add_handler(CommandHandler("reopen", reopen_cmd))
+    application.add_handler(
+        MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_members)
+    )
+    application.add_handler(CallbackQueryHandler(verify_callback, pattern=r"^verify:\d+$"))
+    # group=1 so it runs alongside (not instead of) command handlers
+    application.add_handler(
+        MessageHandler(filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION), link_filter),
+        group=1,
+    )

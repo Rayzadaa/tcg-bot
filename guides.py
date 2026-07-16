@@ -1,0 +1,161 @@
+"""Per-topic how-to guides. /postguides posts + pins the right guide in each assigned topic."""
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import CommandHandler, ContextTypes
+
+import db
+from helpers import is_group_admin, require_setup, topic_kwargs
+
+GUIDES = {
+    "claimsales": (
+        "🃏 <b>CLAIM SALES — HOW IT WORKS</b>\n\n"
+        "⚠️ <b>Admin-only sales topic.</b> Only admins post cards &amp; slabs here.\n"
+        "Members can't chat in this topic — the only reply allowed is <b>claim</b>.\n\n"
+        "<b>How to buy</b>\n"
+        "1️⃣ See a card you want? Reply <b>claim</b> to that post.\n"
+        "2️⃣ First claim wins! I'll DM you the payment instructions.\n"
+        "3️⃣ Pay, then send your payment proof to any group admin.\n"
+        "4️⃣ An admin marks it sold once payment is confirmed.\n\n"
+        "<b>Important</b>\n"
+        "• Start a chat with me first ({bot} → press <b>Start</b>) or I can't DM you.\n"
+        "• Lost the payment info? DM me /paydetails.\n"
+        "• A claim is a commitment to buy — no claim-and-ghost 🙅\n"
+        "• Any other message here gets removed automatically.\n\n"
+        "📜 Group /rules apply. Happy claiming!"
+    ),
+    "sell": (
+        "💰 <b>MEMBER SALES (WTS) — HOW IT WORKS</b>\n\n"
+        "<b>Posting a sale</b>\n"
+        "• Post your card right here: photo + description in one message.\n"
+        "  First line = card name, then set / condition / price.\n"
+        "  <i>Example:</i>\n"
+        "  <i>Charizard ex 199/165</i>\n"
+        "  <i>Obsidian Flames, NM, S$50</i>\n"
+        "• Or message me privately and send /sell for a guided post.\n"
+        "• Either way it becomes a numbered listing findable with /search.\n\n"
+        "<b>Buying</b>\n"
+        "• Reply to the post or PM the seller to deal.\n"
+        "• Deals are between buyer and seller — check condition before paying 🙂\n\n"
+        "<b>When it's sold</b>\n"
+        "• Seller taps «✅ Mark as sold» under the post (only the seller can).\n\n"
+        "📜 Group /rules apply. Happy selling!"
+    ),
+    "trade": (
+        "🔄 <b>TRADES — HOW IT WORKS</b>\n\n"
+        "<b>Posting a trade</b>\n"
+        "• Post right here: photo of your card + what you're looking for.\n"
+        "  First line = the card you're offering.\n"
+        "  <i>Example:</i>\n"
+        "  <i>Iono SAR 237/091</i>\n"
+        "  <i>Looking for: Pikachu ex or Charizard ex, NM only</i>\n"
+        "• Or message me privately and send /trade for a guided post.\n\n"
+        "<b>Making a deal</b>\n"
+        "• Reply to the post or PM the trader to negotiate.\n"
+        "• State card conditions honestly — check /rules.\n\n"
+        "<b>When it's traded</b>\n"
+        "• Tap «✅ Mark as sold / closed» under your post.\n\n"
+        "Happy trading! 🤝"
+    ),
+    "buy": (
+        "🛒 <b>BUY — LOOKING FOR A CARD?</b>\n\n"
+        "<b>Posting a want</b>\n"
+        "• Post right here what you're hunting for + your budget.\n"
+        "  <i>Example:</i>\n"
+        "  <i>WTB Umbreon VMAX alt art</i>\n"
+        "  <i>Budget S$250, NM only, can meet at locals</i>\n"
+        "• Or message me privately and send /buy for a guided post.\n\n"
+        "<b>Selling to a buyer</b>\n"
+        "• Have the card? Reply to their post or PM them directly.\n\n"
+        "<b>Found it?</b>\n"
+        "• Tap «✅ Mark as sold / closed» under your post so people stop offering.\n\n"
+        "💡 Tip: /search shows if someone is already selling what you want!"
+    ),
+    "welcome": (
+        "👋 <b>WELCOME TO THE GROUP!</b>\n\n"
+        "We're a Pokémon TCG community — trades, sales, meetups and giveaways.\n\n"
+        "<b>Getting started</b>\n"
+        "• Read the group /rules first.\n"
+        "• New members may need to tap the «✅ I'm human» button to unlock chat.\n\n"
+        "<b>Where things happen</b>\n"
+        "• 🃏 <b>Claim Sales</b> — admin sales; reply <b>claim</b> on a post to buy\n"
+        "• 🔄 <b>Trades</b> — swap cards\n"
+        "• 🛒 <b>Buy</b> — post cards you're hunting for\n"
+        "• 📅 <b>Announcement</b> — events &amp; meetups (tap RSVP!)\n"
+        "• 🎁 <b>Giveaway</b> — free stuff, tap Join\n\n"
+        "<b>Handy bot commands</b>\n"
+        "• /listings — latest open listings\n"
+        "• /search charizard — find a card\n"
+        "• /events — upcoming meetups\n"
+        "• Message me privately for /sell, /trade, /buy guided posts\n\n"
+        "Say hi and show us your collection! 🎉"
+    ),
+    "events": (
+        "📅 <b>ANNOUNCEMENTS &amp; EVENTS</b>\n\n"
+        "• Meetups, locals and tournaments are posted here.\n"
+        "• Tap <b>✅ Going</b> / <b>🤔 Maybe</b> / <b>❌ Can't</b> on an event post — "
+        "you can change your answer anytime.\n"
+        "• I'll remind everyone 24 hours and 2 hours before each event.\n"
+        "• Send /events anytime to see what's coming up.\n\n"
+        "See you at the next one! 🔥"
+    ),
+    "giveaway": (
+        "🎁 <b>GIVEAWAYS — HOW IT WORKS</b>\n\n"
+        "• Admins post giveaways here with a «🎉 Join giveaway» button.\n"
+        "• Tap it to enter — one entry per person, no strings attached.\n"
+        "• The winner is picked at random by the bot and announced right here "
+        "with a tag, so keep notifications on!\n\n"
+        "Good luck, trainers! 🍀"
+    ),
+}
+
+
+async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/postguides — post + pin every guide. /postguides sell — just one."""
+    group_id = await require_setup(update)
+    if group_id is None:
+        return
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can post the guides.")
+        return
+
+    keys = list(GUIDES)
+    if context.args:
+        key = context.args[0].lower()
+        if key not in GUIDES:
+            await update.message.reply_text(
+                "Unknown guide. Options: " + ", ".join(GUIDES)
+            )
+            return
+        keys = [key]
+
+    posted, skipped = [], []
+    for key in keys:
+        kwargs = topic_kwargs(key)
+        if not kwargs:
+            skipped.append(key)
+            continue
+        text = GUIDES[key].replace("{bot}", f"@{context.bot.username}")
+        msg = await context.bot.send_message(
+            group_id, text, parse_mode=ParseMode.HTML, **kwargs
+        )
+        try:
+            await context.bot.pin_chat_message(
+                group_id, msg.message_id, disable_notification=True
+            )
+        except Exception:
+            pass  # pinning needs admin rights
+        posted.append(key)
+
+    lines = []
+    if posted:
+        lines.append("✅ Guide posted & pinned in: " + ", ".join(posted))
+    if skipped:
+        lines.append(
+            "⏭️ Skipped (no topic assigned yet — use /settopic first): "
+            + ", ".join(skipped)
+        )
+    await update.message.reply_text("\n".join(lines))
+
+
+def register(application):
+    application.add_handler(CommandHandler("postguides", postguides_cmd))

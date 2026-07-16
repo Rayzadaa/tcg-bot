@@ -1,0 +1,89 @@
+# TCG Group Bot
+
+Telegram bot for running a Pokémon TCG community group: card sale/trade listings,
+events with RSVP + reminders, and group admin tools.
+
+## One-time setup
+
+1. **Create the bot on Telegram**
+   - Message [@BotFather](https://t.me/BotFather)
+   - Send `/newbot`, pick a name (e.g. *My TCG Group Bot*) and a username (must end in `bot`)
+   - Copy the **token** it gives you
+   - Also send `/setprivacy` to BotFather, pick your bot, choose **Disable**
+     (needed so the welcome/anti-spam features can see group activity)
+
+2. **Install & configure** (in this folder)
+   ```
+   python -m venv venv
+   venv\Scripts\pip install -r requirements.txt
+   python bot.py        (first run creates config.json, then exits)
+   ```
+   Open `config.json` and paste your token into `bot_token`.
+   Set `timezone` if you're not in Singapore (default `Asia/Singapore`).
+
+3. **Run it**
+   - Double-click `start_bot.bat` (or run `python bot.py` inside the venv)
+
+4. **Link your group**
+   - Add the bot to your TCG group
+   - Promote it to **admin** (lets it pin events, verify members, delete spam)
+   - Send `/setup` in the group (you must be a group admin)
+
+## Commands
+
+| Command | Who | Where | What |
+|---|---|---|---|
+| `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, posts listing to group |
+| `/mylistings` | anyone | DM | close your listings (edits group post to CLOSED) |
+| `/listings`, `/search <text>` | anyone | anywhere | browse open listings |
+| `/events` | anyone | anywhere | upcoming events with RSVP counts |
+| `/newevent` | admins | DM | create event → posted + pinned with RSVP buttons |
+| `/cancelevent <id>` | admins | anywhere | cancel an event |
+| `/rules` | anyone | anywhere | show rules |
+| `/setrules <text>`, `/setwelcome <text>` | admins | anywhere | customise texts (`{name}` = new member) |
+| `/verify on\|off` | admins | anywhere | new members must tap a button before chatting |
+| `/antilink on\|off` | admins | anywhere | auto-delete Telegram invite links from non-admins |
+| `/paydetails` | anyone | DM | payment info for cards you've claimed |
+| `/setpayment <text>` | admins | anywhere | payment instructions DM'd to claimers |
+| `/claimsonly on\|off` | admins | anywhere | sell topic: admins post, members only reply "claim" (default on) |
+| `/reopen <id>` | admins | anywhere | release a claim / reopen a listing |
+| `/giveaway <prize>` | admins | anywhere | start a giveaway with a Join button |
+| `/draw <id>` | admins | anywhere | pick and announce a random giveaway winner |
+| `/setup` | admins | in the group | link the bot to the group |
+| `/settopic <type>` | admins | inside a topic | route posts of that type to the topic |
+| `/postguides [type]` | admins | anywhere | post & pin a how-to guide in each assigned topic |
+
+### Topic routing (forum groups)
+
+If your group uses topics, send `/settopic <type>` **inside** the topic where that
+kind of post belongs. Types: `claimsales`, `sell`, `buy`, `trade`, `welcome`,
+`events`, `giveaway`. Example: open your *Claim Sales* topic and send
+`/settopic claimsales`; `sell` is for a members' WTS topic.
+`/settopic` alone shows current assignments; `/settopic sell off` resets one to General.
+
+Members can also post **directly** in a buy/trade topic (text or photo) — the bot
+auto-saves it as a numbered listing and replies with a "Mark as sold" button, so direct
+posts show up in `/search` and `/listings` too. Short replies/chatter are ignored.
+Turn this off with `/autolist off`.
+
+### Claim sales (claimsales topic)
+
+By default the claim-sales topic runs in **claims-only mode**: admins post cards/slabs,
+and members may only reply "claim" — anything else they send there is deleted
+(needs the bot to be a group admin). The first "claim" locks the listing and the
+bot DMs the claimer the payment instructions set via `/setpayment`. The claimer
+pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
+release a backed-out claim with `/reopen <id>`. Turn the restriction off with
+`/claimsonly off` (claims still work, members can also chat/post).
+
+Admins may post with Telegram's "Remain anonymous" setting: those listings are
+attributed to "Admin Team", claimers are told to send payment proof to any admin,
+and any admin can tap "Mark as sold" or use `/reopen` on them.
+
+Event reminders are posted to the group 24 hours and 2 hours before start,
+and survive bot restarts.
+
+## Data
+
+Everything is stored in `tcgbot.db` (SQLite) next to the bot. Back that file up
+if you move to another machine. `config.json` holds your bot token — don't share it.
