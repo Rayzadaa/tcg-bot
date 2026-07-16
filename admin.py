@@ -254,6 +254,12 @@ async def claimsonly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   default="on")
 
 
+async def postlimit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _toggle(update, context, "postlimit",
+                  "Daily post limit (one WTS/WTB/trade post per member per day)",
+                  default="on")
+
+
 async def setpayment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
         await update.message.reply_text("Only group admins can set payment instructions.")
@@ -325,6 +331,7 @@ def register(application):
     application.add_handler(CommandHandler("antilink", antilink_cmd))
     application.add_handler(CommandHandler("autolist", autolist_cmd))
     application.add_handler(CommandHandler("claimsonly", claimsonly_cmd))
+    application.add_handler(CommandHandler("postlimit", postlimit_cmd))
     application.add_handler(CommandHandler("setpayment", setpayment_cmd))
     application.add_handler(CommandHandler("reopen", reopen_cmd))
     application.add_handler(

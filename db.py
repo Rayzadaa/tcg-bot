@@ -137,6 +137,25 @@ def set_listing_message(listing_id: int, message_id: int, source_message_id=None
             )
 
 
+def listings_by_group_message(message_id: int):
+    """All listings sharing one group post (multi-card posts create several rows)."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE message_id = ? ORDER BY id", (message_id,)
+        ).fetchall()
+
+
+def seconds_since_last_post(user_id: int, kind: str) -> float | None:
+    """Seconds since the user's newest listing of this kind, or None if they have none."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT (julianday('now') - julianday(MAX(created_at))) * 86400 AS elapsed "
+            "FROM listings WHERE user_id = ? AND kind = ?",
+            (user_id, kind),
+        ).fetchone()
+    return row["elapsed"] if row and row["elapsed"] is not None else None
+
+
 def find_listing_by_message(message_id: int):
     with get_conn() as conn:
         return conn.execute(

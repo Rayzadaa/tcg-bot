@@ -22,10 +22,10 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 HELP_TEXT = """🃏 <b>TCG Group Bot</b>
 
-<b>Trading</b> (message me privately)
-/sell — post a card for sale
-/trade — post a card for trade
-/buy — post a card you're looking to buy
+<b>Trading</b> (message me privately — one post per day, up to 10 cards per post)
+/sell — post cards for sale
+/trade — post cards for trade
+/buy — post cards you're looking to buy
 /mylistings — your open listings (close them here)
 /listings — latest open listings
 /search &lt;text&gt; — search listings
@@ -47,6 +47,7 @@ HELP_TEXT = """🃏 <b>TCG Group Bot</b>
 /antilink on|off — auto-remove invite links (admins)
 /autolist on|off — auto-save posts in marketplace topics as listings (admins)
 /claimsonly on|off — claim sales topic: admins post, members only reply claim (admins)
+/postlimit on|off — one WTS/WTB/trade post per member per day (admins)
 /setpayment &lt;text&gt; — payment instructions sent to claimers (admins)
 /reopen &lt;id&gt; — release a claim / reopen a listing (admins)
 /setup — link the bot to this group (admins, run in group)

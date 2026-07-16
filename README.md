@@ -33,7 +33,7 @@ events with RSVP + reminders, and group admin tools.
 
 | Command | Who | Where | What |
 |---|---|---|---|
-| `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, posts listing to group |
+| `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, up to 10 cards in one post; in the group the command is auto-deleted with a DM hint |
 | `/mylistings` | anyone | DM | close your listings (edits group post to CLOSED) |
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings |
 | `/events` | anyone | anywhere | upcoming events with RSVP counts |
@@ -46,6 +46,7 @@ events with RSVP + reminders, and group admin tools.
 | `/paydetails` | anyone | DM | payment info for cards you've claimed |
 | `/setpayment <text>` | admins | anywhere | payment instructions DM'd to claimers |
 | `/claimsonly on\|off` | admins | anywhere | sell topic: admins post, members only reply "claim" (default on) |
+| `/postlimit on\|off` | admins | anywhere | one WTS/WTB/trade post per member per day, admins exempt (default on) |
 | `/reopen <id>` | admins | anywhere | release a claim / reopen a listing |
 | `/giveaway <prize>` | admins | anywhere | start a giveaway with a Join button |
 | `/draw <id>` | admins | anywhere | pick and announce a random giveaway winner |
@@ -64,7 +65,8 @@ kind of post belongs. Types: `claimsales`, `sell`, `buy`, `trade`, `welcome`,
 Members can also post **directly** in a buy/trade topic (text or photo) — the bot
 auto-saves it as a numbered listing and replies with a "Mark as sold" button, so direct
 posts show up in `/search` and `/listings` too. Short replies/chatter are ignored.
-Turn this off with `/autolist off`.
+Turn this off with `/autolist off`. The daily post limit applies to direct posts as
+well — a member's second post within 24 h is deleted with a self-deleting reminder.
 
 ### Claim sales (claimsales topic)
 

@@ -1,5 +1,5 @@
 """Trading: /sell and /trade guided flows (in DM), listings browse/search/close."""
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     CallbackQueryHandler,
@@ -23,6 +23,12 @@ KIND_INFO = {
 
 KIND_TAGS = {"sell": "💰", "trade": "🔄", "buy": "🛒"}
 
+KIND_LABELS = {"sell": "WTS", "trade": "trade", "buy": "WTB"}
+
+MAX_CARDS_PER_POST = 10
+POST_COOLDOWN_SECONDS = 24 * 3600
+HINT_DELETE_SECONDS = 60
+
 
 def is_anon_listing(listing) -> bool:
     """Anonymous-admin listings are attributed to the group itself (negative id)."""
@@ -44,6 +50,26 @@ def listing_text(listing) -> str:
         f"<b>{label}:</b> {esc(listing['price_or_want'])}\n"
         f"<b>{who}:</b> {seller_html(listing)}"
     )
+
+
+def bundle_text(listings) -> str:
+    """One group post covering several cards from the same member."""
+    header, label, who = KIND_INFO[listings[0]["kind"]]
+    open_count = sum(1 for l in listings if l["status"] != "closed")
+    lines = [
+        f"{header} — {len(listings)} cards",
+        f"<b>{who}:</b> {seller_html(listings[0])}",
+    ]
+    for l in listings:
+        card = esc(l["card"])
+        if l["status"] == "closed":
+            lines.append(f"\n✅ <b>#{l['id']}</b> <s>{card}</s> — sold / closed")
+        else:
+            lines.append(f"\n<b>#{l['id']}</b> {card}")
+            lines.append(f"{esc(l['details'])} — <b>{label}:</b> {esc(l['price_or_want'])}")
+    if open_count == 0:
+        lines.insert(0, "✅ <b>ALL SOLD / CLOSED</b>")
+    return "\n".join(lines)
 
 
 def listing_line(listing) -> str:
@@ -69,19 +95,75 @@ async def start_buy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return await _start_listing(update, context, "buy")
 
 
+def _cooldown_remaining(user_id: int, kind: str) -> str | None:
+    """Time left (as 'Xh Ym') before the user may post this kind again, or None."""
+    if db.get_setting("postlimit", "on") != "on":
+        return None
+    elapsed = db.seconds_since_last_post(user_id, kind)
+    if elapsed is None or elapsed >= POST_COOLDOWN_SECONDS:
+        return None
+    left = int(POST_COOLDOWN_SECONDS - elapsed)
+    return f"{left // 3600}h {left % 3600 // 60}m"
+
+
+async def _delete_message_job(context: ContextTypes.DEFAULT_TYPE):
+    chat_id, message_id = context.job.data
+    try:
+        await context.bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass  # already deleted, or the bot lacks delete rights
+
+
+def _schedule_delete(context, message, delay: int = HINT_DELETE_SECONDS):
+    if context.job_queue:
+        context.job_queue.run_once(
+            _delete_message_job, delay, data=(message.chat_id, message.message_id)
+        )
+
+
+async def _group_command_cleanup(update: Update, context, kind: str):
+    """A /sell-style command sent in the group: point to DM, then tidy both messages away."""
+    msg = update.effective_message
+    user = update.effective_user
+    thread = {"message_thread_id": msg.message_thread_id} if msg.message_thread_id else {}
+    hint = await context.bot.send_message(
+        msg.chat_id,
+        f"👋 {mention(user.id, display_name(user))} — listings are created in DM to keep "
+        f'this topic clean. Tap <a href="https://t.me/{context.bot.username}">'
+        f"@{context.bot.username}</a>, press <b>Start</b>, then send /{kind} there.",
+        parse_mode=ParseMode.HTML,
+        **thread,
+    )
+    try:
+        await msg.delete()
+    except Exception:
+        pass  # needs delete permission
+    _schedule_delete(context, hint)
+
+
 async def _start_listing(update: Update, context, kind: str) -> int:
     if update.effective_chat.type != "private":
-        await update.message.reply_text(
-            f"Message me privately to create a listing 🙂 Tap my name and send /{kind} there."
-        )
+        await _group_command_cleanup(update, context, kind)
         return ConversationHandler.END
     if await require_setup(update) is None:
         return ConversationHandler.END
+    if not await is_group_admin(context, update.effective_user.id):
+        wait = _cooldown_remaining(update.effective_user.id, kind)
+        if wait:
+            await update.message.reply_text(
+                f"⏳ You've already made a {KIND_LABELS[kind]} post in the last 24 hours — "
+                f"you can post again in {wait}.\n\n"
+                f"Tip: one post can hold up to {MAX_CARDS_PER_POST} cards, so bundle "
+                f"everything together. Send /mylistings to manage your current listings."
+            )
+            return ConversationHandler.END
     context.user_data["kind"] = kind
+    context.user_data["items"] = []
     verb = {"sell": "selling", "trade": "trading away", "buy": "looking to buy"}[kind]
     await update.message.reply_text(
         f"What card are you {verb}?\n"
         f"Example: Charizard ex 199/165\n\n"
+        f"You can add up to {MAX_CARDS_PER_POST} cards — they all go out as one post.\n"
         f"(Send /cancel anytime to stop.)"
     )
     return CARD
@@ -113,51 +195,104 @@ async def got_price(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["price_or_want"] = update.message.text.strip()
     if context.user_data["kind"] == "buy":
         # no photo needed when you don't have the card yet
-        return await _post_listing(update, context, None)
+        return await _item_done(update, context, None)
     await update.message.reply_text("Send a photo of the card, or /skip to post without one.")
     return PHOTO
 
 
 async def got_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     photo_file_id = update.message.photo[-1].file_id
-    return await _post_listing(update, context, photo_file_id)
+    return await _item_done(update, context, photo_file_id)
 
 
 async def skip_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    return await _post_listing(update, context, None)
+    return await _item_done(update, context, None)
 
 
-async def _post_listing(update: Update, context, photo_file_id) -> int:
+async def _item_done(update: Update, context, photo_file_id) -> int:
+    """One card is complete — loop back for the next one, or post at the cap."""
+    items = context.user_data.setdefault("items", [])
+    items.append({
+        "card": context.user_data.pop("card")[:80],
+        "details": context.user_data.pop("details")[:150],
+        "price_or_want": context.user_data.pop("price_or_want")[:80],
+        "photo": photo_file_id,
+    })
+    if len(items) >= MAX_CARDS_PER_POST:
+        await update.message.reply_text(
+            f"That's {MAX_CARDS_PER_POST} cards — the max for one post. Posting now!"
+        )
+        return await _post_listing(update, context)
+    await update.message.reply_text(
+        f"Card added ✅ ({len(items)} in this post so far)\n"
+        f"Send the next card's name to add another, or /done to post everything."
+    )
+    return CARD
+
+
+async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not context.user_data.get("items"):
+        await update.message.reply_text("Add at least one card first 🙂 What card is it?")
+        return CARD
+    return await _post_listing(update, context)
+
+
+async def _post_listing(update: Update, context) -> int:
     group_id = db.get_group_id()
     user = update.effective_user
-    listing_id = db.add_listing(
-        user.id,
-        display_name(user),
-        context.user_data["kind"],
-        context.user_data["card"],
-        context.user_data["details"],
-        context.user_data["price_or_want"],
-        photo_file_id,
-    )
-    listing = db.get_listing(listing_id)
-    text = listing_text(listing)
+    kind = context.user_data["kind"]
+    items = context.user_data["items"]
 
-    thread_kwargs = topic_kwargs(context.user_data["kind"])
-
-    if photo_file_id:
-        msg = await context.bot.send_photo(
-            group_id, photo_file_id, caption=text, parse_mode=ParseMode.HTML,
-            **thread_kwargs,
+    listings = [
+        db.get_listing(
+            db.add_listing(
+                user.id, display_name(user), kind,
+                it["card"], it["details"], it["price_or_want"], it["photo"],
+            )
         )
+        for it in items
+    ]
+
+    thread_kwargs = topic_kwargs(kind)
+
+    if len(listings) == 1:
+        text = listing_text(listings[0])
+        if items[0]["photo"]:
+            msg = await context.bot.send_photo(
+                group_id, items[0]["photo"], caption=text, parse_mode=ParseMode.HTML,
+                **thread_kwargs,
+            )
+        else:
+            msg = await context.bot.send_message(
+                group_id, text, parse_mode=ParseMode.HTML, **thread_kwargs
+            )
     else:
         msg = await context.bot.send_message(
-            group_id, text, parse_mode=ParseMode.HTML, **thread_kwargs
+            group_id, bundle_text(listings), parse_mode=ParseMode.HTML, **thread_kwargs
         )
-    db.set_listing_message(listing_id, msg.message_id, source_message_id=msg.message_id)
+        photo_ids = [it["photo"] for it in items if it["photo"]]
+        try:
+            if len(photo_ids) == 1:
+                await context.bot.send_photo(
+                    group_id, photo_ids[0], reply_to_message_id=msg.message_id,
+                    **thread_kwargs,
+                )
+            elif photo_ids:  # media groups take 2-10 items
+                await context.bot.send_media_group(
+                    group_id, [InputMediaPhoto(p) for p in photo_ids],
+                    reply_to_message_id=msg.message_id, **thread_kwargs,
+                )
+        except Exception:
+            pass  # the text post is the listing of record; photos are best-effort
 
+    for listing in listings:
+        db.set_listing_message(listing["id"], msg.message_id, source_message_id=msg.message_id)
+
+    ids = ", ".join(f"#{l['id']}" for l in listings)
+    plural = "s" if len(listings) > 1 else ""
     await update.message.reply_text(
-        f"Posted to the group as listing #{listing_id} ✅\n"
-        f"When it's done, send /mylistings here to mark it closed."
+        f"Posted to the group ✅ ({len(listings)} card{plural}: {ids})\n"
+        f"When something's done, send /mylistings here to mark it closed."
     )
     context.user_data.clear()
     return ConversationHandler.END
@@ -232,6 +367,26 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not photo and len(text) < 15:
         return  # short chatter like "up" or "still available?"
 
+    # claim-sales listings are stored as kind 'sell'; the topic decides the behavior
+    listing_kind = "sell" if kind == "claimsales" else kind
+
+    # one post per day per member (admins exempt) — direct topic posts count too
+    if not user_is_admin:
+        wait = _cooldown_remaining(msg.from_user.id, listing_kind)
+        if wait:
+            warn = await msg.reply_text(
+                f"⏳ {mention(msg.from_user.id, display_name(msg.from_user))} — one "
+                f"{KIND_LABELS[listing_kind]} post per day, please. You can post again "
+                f"in {wait}.\nTip: put all your cards in a single post!",
+                parse_mode=ParseMode.HTML,
+            )
+            try:
+                await msg.delete()
+            except Exception:
+                pass  # needs delete permission
+            _schedule_delete(context, warn)
+            return
+
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     card = (lines[0] if lines else "(photo listing)")[:80]
     details = " ".join(lines[1:])[:200] if len(lines) > 1 else "see post"
@@ -240,8 +395,6 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         seller_id, seller_name = group_id, "Admin Team"
     else:
         seller_id, seller_name = msg.from_user.id, display_name(msg.from_user)
-    # claim-sales listings are stored as kind 'sell'; the topic decides the behavior
-    listing_kind = "sell" if kind == "claimsales" else kind
     listing_id = db.add_listing(
         seller_id, seller_name, listing_kind, card, details, "", photo,
         source="member", source_message_id=msg.message_id,
@@ -403,11 +556,20 @@ async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Update the group post so buyers know it's gone.
     group_id = db.get_group_id()
     if group_id and listing["message_id"]:
+        siblings = db.listings_by_group_message(listing["message_id"])
         try:
             if listing["source"] == "member":
                 # our reply under the member's own post
                 await context.bot.edit_message_text(
                     f"✅ <b>SOLD / CLOSED</b> — listing #{listing_id} ({esc(listing['card'])})",
+                    chat_id=group_id,
+                    message_id=listing["message_id"],
+                    parse_mode=ParseMode.HTML,
+                )
+            elif len(siblings) > 1:
+                # multi-card post: re-render with this card struck through
+                await context.bot.edit_message_text(
+                    bundle_text(siblings),
                     chat_id=group_id,
                     message_id=listing["message_id"],
                     parse_mode=ParseMode.HTML,
@@ -447,7 +609,10 @@ def register(application):
             CommandHandler("buy", start_buy),
         ],
         states={
-            CARD: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_card)],
+            CARD: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_card),
+                CommandHandler("done", done_cmd),
+            ],
             DETAILS: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_details)],
             PRICE_OR_WANT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_price)],
             PHOTO: [
