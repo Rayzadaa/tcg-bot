@@ -1,8 +1,9 @@
-"""Shared helpers: admin checks, mentions, group guard."""
+"""Shared helpers: admin checks, mentions, group guard, DM-redirect & self-deleting notes."""
 import html
 import time
 
 from telegram import Update, User
+from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 import db
@@ -70,6 +71,41 @@ def schedule_delete(context, message, delay: int = HINT_DELETE_SECONDS):
         context.job_queue.run_once(
             _delete_message_job, delay, data=(message.chat_id, message.message_id)
         )
+
+
+async def group_cleanup_note(update: Update, context, note_text: str):
+    """Posts a self-deleting note in the same group/topic, then deletes the command."""
+    msg = update.effective_message
+    thread = {"message_thread_id": msg.message_thread_id} if msg.message_thread_id else {}
+    note = await context.bot.send_message(
+        msg.chat_id, note_text, parse_mode=ParseMode.HTML, **thread
+    )
+    schedule_delete(context, note)
+    try:
+        await msg.delete()
+    except Exception:
+        pass  # needs delete permission
+
+
+async def dm_or_redirect(update: Update, context, text: str, parse_mode=None) -> bool:
+    """Answers in DM. Used from a group, it DMs the user, deletes their command and
+    leaves a self-deleting note. Returns False if the user never started the bot."""
+    user = update.effective_user
+    if update.effective_chat.type == "private":
+        await update.effective_message.reply_text(text, parse_mode=parse_mode)
+        return True
+    try:
+        await context.bot.send_message(user.id, text, parse_mode=parse_mode)
+        delivered = True
+        note = f"📬 {mention(user.id, display_name(user))} — answered in your DM!"
+    except Exception:  # bots can't DM users who never pressed Start
+        delivered = False
+        note = (
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username}, "
+            f"press <b>Start</b>, then send that command there."
+        )
+    await group_cleanup_note(update, context, note)
+    return delivered
 
 
 def topic_kwargs(key: str) -> dict:

@@ -10,7 +10,14 @@ from telegram.ext import (
 )
 
 import db
-from helpers import esc, is_group_admin, mention, schedule_delete, topic_kwargs
+from helpers import (
+    dm_or_redirect,
+    esc,
+    is_group_admin,
+    mention,
+    schedule_delete,
+    topic_kwargs,
+)
 
 TOPIC_KEYS = {
     "claimsales": "admin-only claim sales — members reply 'claim' (your Claim Sales topic)",
@@ -227,8 +234,10 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rules = db.get_setting("rules", DEFAULT_RULES)
-    await update.message.reply_text(f"📜 <b>Group rules</b>\n{esc(rules)}",
-                                    parse_mode=ParseMode.HTML)
+    await dm_or_redirect(
+        update, context, f"📜 <b>Group rules</b>\n{esc(rules)}",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def setrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):

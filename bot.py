@@ -15,7 +15,7 @@ import events
 import giveaway
 import guides
 import trading
-from helpers import display_name, is_group_admin, mention, schedule_delete
+from helpers import dm_or_redirect, is_group_admin
 
 logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s: %(message)s", level=logging.INFO
@@ -41,7 +41,8 @@ Reply <b>claim</b> to an admin's post — first claim wins, I'll DM you payment 
 Giveaways: tap «🎉 Join» on the giveaway post.
 
 <b>Group</b>
-/rules — show the group rules
+/rules — the group rules
+/guide — how-to guides for WTS, WTB, trades &amp; claim sales
 /help — see this guide again
 """
 
@@ -66,36 +67,10 @@ ADMIN_HELP = """
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
     text = HELP_TEXT
-    if await is_group_admin(context, user.id):
+    if await is_group_admin(context, update.effective_user.id):
         text += ADMIN_HELP
-
-    if update.effective_chat.type == "private":
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML)
-        return
-
-    # /help or /start in the group: deliver the guide by DM and tidy the topic
-    msg = update.effective_message
-    thread = {"message_thread_id": msg.message_thread_id} if msg.message_thread_id else {}
-    try:
-        await context.bot.send_message(user.id, text, parse_mode=ParseMode.HTML)
-        note_text = (
-            f"📬 {mention(user.id, display_name(user))} — I've sent you the guide in DM!"
-        )
-    except Exception:  # the member never started the bot, so it can't DM them
-        note_text = (
-            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username}, "
-            f"press <b>Start</b>, then send /help there to get the guide by DM."
-        )
-    note = await context.bot.send_message(
-        msg.chat_id, note_text, parse_mode=ParseMode.HTML, **thread
-    )
-    schedule_delete(context, note)
-    try:
-        await msg.delete()
-    except Exception:
-        pass  # needs delete permission
+    await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
 
 
 async def post_init(application: Application):

@@ -35,17 +35,18 @@ events with RSVP + reminders, and group admin tools.
 |---|---|---|---|
 | `/help`, `/start` | anyone | anywhere | the guide, by DM; in the group the command is auto-deleted (admins see extra commands) |
 | `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, up to 10 cards in one post; in the group the command is auto-deleted with a DM hint |
-| `/mylistings` | anyone | DM | close your listings (edits group post to CLOSED) |
-| `/listings`, `/search <text>` | anyone | anywhere | browse open listings |
-| `/events` | anyone | anywhere | upcoming events with RSVP counts |
+| `/mylistings` | anyone | anywhere | your open listings with close buttons, by DM |
+| `/listings`, `/search <text>` | anyone | anywhere | browse open listings (answered by DM from the group) |
+| `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
+| `/events` | anyone | anywhere | upcoming events with RSVP counts (answered by DM from the group) |
 | `/newevent` | admins | DM | create event → posted + pinned with RSVP buttons |
 | `/cancelevent <id>` | admins | anywhere | cancel an event |
-| `/rules` | anyone | anywhere | show rules |
+| `/rules` | anyone | anywhere | show rules (answered by DM from the group) |
 | `/setrules <text>`, `/setwelcome <text>` | admins | anywhere | customise texts (`{name}` = new member) |
 | `/verify on\|off` | admins | anywhere | new members must tap a button before chatting |
 | — new-member welcome | — | — | welcome text + rules are DM'd to joiners; if they never started the bot, a short self-deleting pointer is posted in the group instead |
 | `/antilink on\|off` | admins | anywhere | auto-delete Telegram invite links from non-admins |
-| `/paydetails` | anyone | DM | payment info for cards you've claimed |
+| `/paydetails` | anyone | anywhere | payment info for cards you've claimed, by DM |
 | `/setpayment <text>` | admins | anywhere | payment instructions DM'd to claimers |
 | `/claimsonly on\|off` | admins | anywhere | sell topic: admins post, members only reply "claim" (default on) |
 | `/postlimit on\|off` | admins | anywhere | one WTS/WTB/trade post per member per day, admins exempt (default on) |

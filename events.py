@@ -14,7 +14,14 @@ from telegram.ext import (
 
 import config
 import db
-from helpers import display_name, esc, is_group_admin, require_setup, topic_kwargs
+from helpers import (
+    display_name,
+    dm_or_redirect,
+    esc,
+    is_group_admin,
+    require_setup,
+    topic_kwargs,
+)
 
 TITLE, WHEN, LOCATION, DESCRIPTION = range(4)
 
@@ -185,7 +192,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now = datetime.now(config.TZ)
     upcoming = [e for e in db.active_events() if event_dt(e) >= now]
     if not upcoming:
-        await update.message.reply_text("No upcoming events.")
+        await dm_or_redirect(update, context, "No upcoming events.")
         return
     lines = []
     for e in upcoming:
@@ -193,7 +200,8 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         when = event_dt(e).strftime("%a %d %b, %I:%M %p")
         lines.append(f"📅 <b>#{e['id']} {esc(e['title'])}</b> — {when} @ {esc(e['location'])} "
                      f"({going} going)")
-    await update.message.reply_text(
+    await dm_or_redirect(
+        update, context,
         "<b>Upcoming events</b>\n" + "\n".join(lines), parse_mode=ParseMode.HTML
     )
 

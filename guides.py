@@ -1,10 +1,10 @@
-"""Per-topic how-to guides. /postguides posts + pins the right guide in each assigned topic."""
+"""Per-topic how-to guides. /postguides posts + pins them in topics; /guide DMs them."""
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import CommandHandler, ContextTypes
 
 import db
-from helpers import is_group_admin, require_setup, topic_kwargs
+from helpers import dm_or_redirect, is_group_admin, require_setup, topic_kwargs
 
 GUIDES = {
     "claimsales": (
@@ -81,6 +81,7 @@ GUIDES = {
         "• /listings — latest open listings\n"
         "• /search charizard — find a card\n"
         "• /events — upcoming meetups\n"
+        "• /guide — how each topic works\n"
         "• Message me privately for /sell, /trade, /buy guided posts\n\n"
         "Say hi and show us your collection! 🎉"
     ),
@@ -102,6 +103,39 @@ GUIDES = {
         "Good luck, trainers! 🍀"
     ),
 }
+
+
+# what members may type after /guide → which guide they get
+GUIDE_ALIASES = {
+    "wts": "sell", "sell": "sell", "sale": "sell", "sales": "sell",
+    "wtb": "buy", "buy": "buy",
+    "trade": "trade", "trades": "trade",
+    "claimsales": "claimsales", "claimsale": "claimsales",
+    "claim": "claimsales", "claims": "claimsales",
+    "welcome": "welcome",
+    "events": "events", "event": "events",
+    "giveaway": "giveaway", "giveaways": "giveaway",
+}
+
+GUIDE_MENU = (
+    "📚 <b>Topic guides</b> — send one of these to read it:\n"
+    "/guide wts — selling cards (WTS)\n"
+    "/guide wtb — looking to buy (WTB)\n"
+    "/guide trade — trading cards\n"
+    "/guide claimsales — buying from admin claim sales\n"
+    "/guide events — events &amp; RSVPs\n"
+    "/guide giveaway — giveaways"
+)
+
+
+async def guide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/guide [wts|wtb|trade|claimsales|events|giveaway] — the how-to guide, by DM."""
+    key = GUIDE_ALIASES.get(context.args[0].lower()) if context.args else None
+    if key is None:
+        text = GUIDE_MENU
+    else:
+        text = GUIDES[key].replace("{bot}", f"@{context.bot.username}")
+    await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
 
 
 async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -154,3 +188,4 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def register(application):
     application.add_handler(CommandHandler("postguides", postguides_cmd))
+    application.add_handler(CommandHandler(["guide", "guides"], guide_cmd))

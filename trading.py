@@ -13,7 +13,9 @@ from telegram.ext import (
 import db
 from helpers import (
     display_name,
+    dm_or_redirect,
     esc,
+    group_cleanup_note,
     is_group_admin,
     mention,
     require_setup,
@@ -115,22 +117,13 @@ def _cooldown_remaining(user_id: int, kind: str) -> str | None:
 
 async def _group_command_cleanup(update: Update, context, kind: str):
     """A /sell-style command sent in the group: point to DM, then tidy both messages away."""
-    msg = update.effective_message
     user = update.effective_user
-    thread = {"message_thread_id": msg.message_thread_id} if msg.message_thread_id else {}
-    hint = await context.bot.send_message(
-        msg.chat_id,
+    await group_cleanup_note(
+        update, context,
         f"👋 {mention(user.id, display_name(user))} — listings are created in DM to keep "
         f'this topic clean. Tap <a href="https://t.me/{context.bot.username}">'
         f"@{context.bot.username}</a>, press <b>Start</b>, then send /{kind} there.",
-        parse_mode=ParseMode.HTML,
-        **thread,
     )
-    try:
-        await msg.delete()
-    except Exception:
-        pass  # needs delete permission
-    schedule_delete(context, hint)
 
 
 async def _start_listing(update: Update, context, kind: str) -> int:
@@ -457,12 +450,9 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
 
 
 async def paydetails_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
-        await update.message.reply_text("Message me privately and send /paydetails there 🙂")
-        return
     rows = db.claimed_by_user(update.effective_user.id)
     if not rows:
-        await update.message.reply_text("You have no pending claims.")
+        await dm_or_redirect(update, context, "You have no pending claims.")
         return
     payment = db.get_setting("payment", "Contact the seller directly for payment details.")
     lines = [
@@ -470,7 +460,8 @@ async def paydetails_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"(seller: {seller_html(r)})"
         for r in rows
     ]
-    await update.message.reply_text(
+    await dm_or_redirect(
+        update, context,
         "<b>Your pending claims</b>\n" + "\n".join(lines) +
         f"\n\n💳 <b>Payment:</b> {esc(payment)}\n"
         f"After paying, send proof to the seller.",
@@ -483,10 +474,11 @@ async def paydetails_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def listings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rows = db.open_listings()
     if not rows:
-        await update.message.reply_text("No open listings right now.")
+        await dm_or_redirect(update, context, "No open listings right now.")
         return
     body = "\n".join(listing_line(r) for r in rows)
-    await update.message.reply_text(
+    await dm_or_redirect(
+        update, context,
         f"📋 <b>Latest open listings</b>\n{body}", parse_mode=ParseMode.HTML
     )
 
@@ -494,33 +486,46 @@ async def listings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     term = " ".join(context.args) if context.args else ""
     if not term:
-        await update.message.reply_text("Usage: /search charizard")
+        await dm_or_redirect(update, context, "Usage: /search charizard")
         return
     rows = db.search_listings(term)
     if not rows:
-        await update.message.reply_text(f'No open listings matching "{term}".')
+        await dm_or_redirect(update, context, f'No open listings matching "{term}".')
         return
     body = "\n".join(listing_line(r) for r in rows)
-    await update.message.reply_text(
+    await dm_or_redirect(
+        update, context,
         f"🔎 <b>Results for {esc(term)}</b>\n{body}", parse_mode=ParseMode.HTML
     )
 
 
 async def mylistings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
-        await update.message.reply_text("Message me privately and send /mylistings there 🙂")
-        return
-    rows = db.user_open_listings(update.effective_user.id)
+    user = update.effective_user
+    rows = db.user_open_listings(user.id)
     if not rows:
-        await update.message.reply_text("You have no open listings.")
+        await dm_or_redirect(update, context, "You have no open listings.")
         return
-    for r in rows:
-        keyboard = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("✅ Mark as sold / closed", callback_data=f"close:{r['id']}")]]
+    in_group = update.effective_chat.type != "private"
+    try:
+        for r in rows:
+            keyboard = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("✅ Mark as sold / closed",
+                                       callback_data=f"close:{r['id']}")]]
+            )
+            # in DM this replies in place; from a group it goes to the user's DM
+            await context.bot.send_message(
+                user.id, listing_line(r), parse_mode=ParseMode.HTML, reply_markup=keyboard
+            )
+        note = f"📬 {mention(user.id, display_name(user))} — sent your listings to DM!"
+    except Exception:  # bots can't DM users who never pressed Start
+        if not in_group:
+            raise
+        note = (
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username}, "
+            f"press <b>Start</b>, then send /mylistings there."
         )
-        await update.message.reply_text(
-            listing_line(r), parse_mode=ParseMode.HTML, reply_markup=keyboard
-        )
+    if in_group:
+        await group_cleanup_note(update, context, note)
 
 
 async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
