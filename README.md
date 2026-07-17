@@ -33,6 +33,7 @@ events with RSVP + reminders, and group admin tools.
 
 | Command | Who | Where | What |
 |---|---|---|---|
+| `/help`, `/start` | anyone | anywhere | the guide, by DM; in the group the command is auto-deleted (admins see extra commands) |
 | `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, up to 10 cards in one post; in the group the command is auto-deleted with a DM hint |
 | `/mylistings` | anyone | DM | close your listings (edits group post to CLOSED) |
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings |
@@ -42,6 +43,7 @@ events with RSVP + reminders, and group admin tools.
 | `/rules` | anyone | anywhere | show rules |
 | `/setrules <text>`, `/setwelcome <text>` | admins | anywhere | customise texts (`{name}` = new member) |
 | `/verify on\|off` | admins | anywhere | new members must tap a button before chatting |
+| — new-member welcome | — | — | welcome text + rules are DM'd to joiners; if they never started the bot, a short self-deleting pointer is posted in the group instead |
 | `/antilink on\|off` | admins | anywhere | auto-delete Telegram invite links from non-admins |
 | `/paydetails` | anyone | DM | payment info for cards you've claimed |
 | `/setpayment <text>` | admins | anywhere | payment instructions DM'd to claimers |

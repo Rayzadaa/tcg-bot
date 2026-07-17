@@ -10,7 +10,7 @@ from telegram.ext import (
 )
 
 import db
-from helpers import esc, is_group_admin, mention, topic_kwargs
+from helpers import esc, is_group_admin, mention, schedule_delete, topic_kwargs
 
 TOPIC_KEYS = {
     "claimsales": "admin-only claim sales — members reply 'claim' (your Claim Sales topic)",
@@ -126,6 +126,24 @@ async def _send_welcome_msg(context, group_id, text, keyboard=None):
     )
 
 
+async def _dm_welcome(context, user) -> bool:
+    """DMs the welcome text + rules. False if the user never started the bot."""
+    name = mention(user.id, user.full_name)
+    welcome = db.get_setting("welcome", DEFAULT_WELCOME).replace("{name}", name)
+    rules = db.get_setting("rules", DEFAULT_RULES)
+    try:
+        await context.bot.send_message(
+            user.id,
+            f"{welcome}\n\n"
+            f"📜 <b>Group rules</b>\n{esc(rules)}\n\n"
+            f"Send /help here anytime to see everything I can do for you.",
+            parse_mode=ParseMode.HTML,
+        )
+        return True
+    except Exception:
+        return False
+
+
 async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     group_id = db.get_group_id()
     if group_id is None or update.effective_chat.id != group_id:
@@ -159,8 +177,16 @@ async def new_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 continue
 
-        welcome = db.get_setting("welcome", DEFAULT_WELCOME)
-        await _send_welcome_msg(context, group_id, welcome.replace("{name}", name))
+        # welcome + rules go to DM to keep the group clean; if the member never
+        # started the bot, leave a short self-deleting pointer in the group
+        if await _dm_welcome(context, user):
+            continue
+        hint = await _send_welcome_msg(
+            context, group_id,
+            f"👋 Welcome {name}! I couldn't DM you the group guide &amp; rules — "
+            f"tap @{context.bot.username}, press <b>Start</b>, then send /help there.",
+        )
+        schedule_delete(context, hint, delay=300)
 
 
 async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -179,11 +205,22 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
     await query.answer("Welcome in!")
 
-    welcome = db.get_setting("welcome", DEFAULT_WELCOME)
     name = mention(query.from_user.id, query.from_user.full_name)
-    await query.edit_message_text(
-        welcome.replace("{name}", name), parse_mode=ParseMode.HTML
-    )
+    if await _dm_welcome(context, query.from_user):
+        # welcome + rules delivered by DM; shrink the group message and tidy it away
+        await query.edit_message_text(
+            f"✅ {name} verified — welcome! I've sent you the group guide by DM 📬",
+            parse_mode=ParseMode.HTML,
+        )
+        schedule_delete(context, query.message, delay=300)
+    else:
+        welcome = db.get_setting("welcome", DEFAULT_WELCOME)
+        await query.edit_message_text(
+            welcome.replace("{name}", name) +
+            f"\n\n💡 Tap @{context.bot.username}, press <b>Start</b>, then send /help "
+            f"to get the rules &amp; guide by DM.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 # ---------- rules / welcome text ----------

@@ -5,6 +5,7 @@ Run:  python bot.py
 import logging
 
 from telegram import Update
+from telegram.constants import ParseMode
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 import admin
@@ -14,15 +15,16 @@ import events
 import giveaway
 import guides
 import trading
+from helpers import display_name, is_group_admin, mention, schedule_delete
 
 logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s: %(message)s", level=logging.INFO
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-HELP_TEXT = """🃏 <b>TCG Group Bot</b>
+HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 
-<b>Trading</b> (message me privately — one post per day, up to 10 cards per post)
+<b>Trading</b> (right here in DM — one post per day, up to 10 cards per post)
 /sell — post cards for sale
 /trade — post cards for trade
 /buy — post cards you're looking to buy
@@ -31,33 +33,69 @@ HELP_TEXT = """🃏 <b>TCG Group Bot</b>
 /search &lt;text&gt; — search listings
 /paydetails — payment info for cards you've claimed
 
-<b>Events</b>
-/events — upcoming events
-/newevent — create an event (admins)
-/cancelevent &lt;id&gt; — cancel an event (admins)
+<b>Buying in the Claim Sales topic</b>
+Reply <b>claim</b> to an admin's post — first claim wins, I'll DM you payment info.
 
-<b>Giveaways</b>
-/giveaway &lt;prize&gt; — start a giveaway (admins)
-/draw &lt;id&gt; — pick a random winner (admins)
+<b>Events &amp; giveaways</b>
+/events — upcoming events (tap RSVP on the group post)
+Giveaways: tap «🎉 Join» on the giveaway post.
 
 <b>Group</b>
 /rules — show the group rules
-/setrules, /setwelcome — customise texts (admins)
-/verify on|off — new-member verification (admins)
-/antilink on|off — auto-remove invite links (admins)
-/autolist on|off — auto-save posts in marketplace topics as listings (admins)
-/claimsonly on|off — claim sales topic: admins post, members only reply claim (admins)
-/postlimit on|off — one WTS/WTB/trade post per member per day (admins)
-/setpayment &lt;text&gt; — payment instructions sent to claimers (admins)
-/reopen &lt;id&gt; — release a claim / reopen a listing (admins)
-/setup — link the bot to this group (admins, run in group)
-/settopic — send inside a topic to route posts there (admins)
-/postguides — post &amp; pin a how-to guide in each assigned topic (admins)
+/help — see this guide again
+"""
+
+ADMIN_HELP = """
+<b>Admin commands</b>
+/newevent — create an event
+/cancelevent &lt;id&gt; — cancel an event
+/giveaway &lt;prize&gt; — start a giveaway
+/draw &lt;id&gt; — pick a random winner
+/setrules, /setwelcome — customise texts
+/verify on|off — new-member verification
+/antilink on|off — auto-remove invite links
+/autolist on|off — auto-save posts in marketplace topics as listings
+/claimsonly on|off — claim sales topic: admins post, members only reply claim
+/postlimit on|off — one WTS/WTB/trade post per member per day
+/setpayment &lt;text&gt; — payment instructions sent to claimers
+/reopen &lt;id&gt; — release a claim / reopen a listing
+/setup — link the bot to this group (run in group)
+/settopic — send inside a topic to route posts there
+/postguides — post &amp; pin a how-to guide in each assigned topic
 """
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(HELP_TEXT, parse_mode="HTML")
+    user = update.effective_user
+    text = HELP_TEXT
+    if await is_group_admin(context, user.id):
+        text += ADMIN_HELP
+
+    if update.effective_chat.type == "private":
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+        return
+
+    # /help or /start in the group: deliver the guide by DM and tidy the topic
+    msg = update.effective_message
+    thread = {"message_thread_id": msg.message_thread_id} if msg.message_thread_id else {}
+    try:
+        await context.bot.send_message(user.id, text, parse_mode=ParseMode.HTML)
+        note_text = (
+            f"📬 {mention(user.id, display_name(user))} — I've sent you the guide in DM!"
+        )
+    except Exception:  # the member never started the bot, so it can't DM them
+        note_text = (
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username}, "
+            f"press <b>Start</b>, then send /help there to get the guide by DM."
+        )
+    note = await context.bot.send_message(
+        msg.chat_id, note_text, parse_mode=ParseMode.HTML, **thread
+    )
+    schedule_delete(context, note)
+    try:
+        await msg.delete()
+    except Exception:
+        pass  # needs delete permission
 
 
 async def post_init(application: Application):

@@ -11,7 +11,15 @@ from telegram.ext import (
 )
 
 import db
-from helpers import display_name, esc, is_group_admin, mention, require_setup, topic_kwargs
+from helpers import (
+    display_name,
+    esc,
+    is_group_admin,
+    mention,
+    require_setup,
+    schedule_delete,
+    topic_kwargs,
+)
 
 CARD, DETAILS, PRICE_OR_WANT, PHOTO = range(4)
 
@@ -27,7 +35,6 @@ KIND_LABELS = {"sell": "WTS", "trade": "trade", "buy": "WTB"}
 
 MAX_CARDS_PER_POST = 10
 POST_COOLDOWN_SECONDS = 24 * 3600
-HINT_DELETE_SECONDS = 60
 
 
 def is_anon_listing(listing) -> bool:
@@ -106,21 +113,6 @@ def _cooldown_remaining(user_id: int, kind: str) -> str | None:
     return f"{left // 3600}h {left % 3600 // 60}m"
 
 
-async def _delete_message_job(context: ContextTypes.DEFAULT_TYPE):
-    chat_id, message_id = context.job.data
-    try:
-        await context.bot.delete_message(chat_id, message_id)
-    except Exception:
-        pass  # already deleted, or the bot lacks delete rights
-
-
-def _schedule_delete(context, message, delay: int = HINT_DELETE_SECONDS):
-    if context.job_queue:
-        context.job_queue.run_once(
-            _delete_message_job, delay, data=(message.chat_id, message.message_id)
-        )
-
-
 async def _group_command_cleanup(update: Update, context, kind: str):
     """A /sell-style command sent in the group: point to DM, then tidy both messages away."""
     msg = update.effective_message
@@ -138,7 +130,7 @@ async def _group_command_cleanup(update: Update, context, kind: str):
         await msg.delete()
     except Exception:
         pass  # needs delete permission
-    _schedule_delete(context, hint)
+    schedule_delete(context, hint)
 
 
 async def _start_listing(update: Update, context, kind: str) -> int:
@@ -384,7 +376,7 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
                 await msg.delete()
             except Exception:
                 pass  # needs delete permission
-            _schedule_delete(context, warn)
+            schedule_delete(context, warn)
             return
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]

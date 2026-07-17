@@ -53,6 +53,25 @@ def display_name(user: User) -> str:
     return user.full_name or user.first_name or str(user.id)
 
 
+HINT_DELETE_SECONDS = 60
+
+
+async def _delete_message_job(context: ContextTypes.DEFAULT_TYPE):
+    chat_id, message_id = context.job.data
+    try:
+        await context.bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass  # already deleted, or the bot lacks delete rights
+
+
+def schedule_delete(context, message, delay: int = HINT_DELETE_SECONDS):
+    """Make a bot message self-destruct after `delay` seconds (keeps topics clean)."""
+    if message is not None and context.job_queue:
+        context.job_queue.run_once(
+            _delete_message_job, delay, data=(message.chat_id, message.message_id)
+        )
+
+
 def topic_kwargs(key: str) -> dict:
     """send_* kwargs to route a message into the topic assigned via /settopic <key>."""
     val = db.get_setting(f"topic_{key}")
