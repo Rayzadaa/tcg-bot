@@ -38,6 +38,7 @@ events with RSVP + reminders, and group admin tools.
 | `/mylistings` | anyone | anywhere | your open listings with close buttons, by DM |
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings (answered by DM from the group) |
 | `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
+| `/report [reason]` | anyone | reply to a post, or DM | scam/bait report DM'd to all admins with forwarded evidence; command is deleted so the reporter stays anonymous |
 | `/events` | anyone | anywhere | upcoming events with RSVP counts (answered by DM from the group) |
 | `/newevent` | admins | DM | create event → posted + pinned with RSVP buttons |
 | `/cancelevent <id>` | admins | anywhere | cancel an event |

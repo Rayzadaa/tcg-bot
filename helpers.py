@@ -27,7 +27,7 @@ async def get_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> frozenset:
         return frozenset()
     if time.time() - _admin_cache["ts"] > ADMIN_CACHE_SECONDS:
         admins = await context.bot.get_chat_administrators(group_id)
-        _admin_cache["ids"] = frozenset(a.user.id for a in admins)
+        _admin_cache["ids"] = frozenset(a.user.id for a in admins if not a.user.is_bot)
         _admin_cache["ts"] = time.time()
     return _admin_cache["ids"]
 

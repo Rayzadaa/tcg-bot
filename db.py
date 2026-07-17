@@ -70,6 +70,17 @@ def init_db():
                 PRIMARY KEY (giveaway_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS reports (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                reporter_id   INTEGER NOT NULL,
+                reporter_name TEXT NOT NULL,
+                target_id     INTEGER,                -- NULL for free-text DM reports
+                target_name   TEXT,
+                reason        TEXT,
+                message_id    INTEGER,                -- the reported group message, if any
+                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS rsvps (
                 event_id  INTEGER NOT NULL,
                 user_id   INTEGER NOT NULL,
@@ -227,6 +238,28 @@ def user_open_listings(user_id: int):
 def close_listing(listing_id: int):
     with get_conn() as conn:
         conn.execute("UPDATE listings SET status = 'closed' WHERE id = ?", (listing_id,))
+
+
+# ---------- reports ----------
+
+def add_report(reporter_id, reporter_name, target_id, target_name, reason, message_id) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO reports (reporter_id, reporter_name, target_id, target_name, "
+            "reason, message_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (reporter_id, reporter_name, target_id, target_name, reason, message_id),
+        )
+        return cur.lastrowid
+
+
+def seconds_since_last_report(user_id: int) -> float | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT (julianday('now') - julianday(MAX(created_at))) * 86400 AS elapsed "
+            "FROM reports WHERE reporter_id = ?",
+            (user_id,),
+        ).fetchone()
+    return row["elapsed"] if row and row["elapsed"] is not None else None
 
 
 # ---------- events ----------

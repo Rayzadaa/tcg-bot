@@ -14,6 +14,7 @@ import db
 import events
 import giveaway
 import guides
+import report
 import trading
 from helpers import dm_or_redirect, is_group_admin
 
@@ -43,6 +44,7 @@ Giveaways: tap «🎉 Join» on the giveaway post.
 <b>Group</b>
 /rules — the group rules
 /guide — how-to guides for WTS, WTB, trades &amp; claim sales
+/report — reply to a scam or bait post to alert the admins privately
 /help — see this guide again
 """
 
@@ -101,6 +103,7 @@ def main():
     events.register(application)
     giveaway.register(application)
     guides.register(application)
+    report.register(application)
     admin.register(application)
 
     print("Bot is running. Press Ctrl+C to stop.")
