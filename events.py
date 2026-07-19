@@ -37,12 +37,22 @@ RSVP_BUTTONS = [
 DATE_FORMATS = (
     "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%y %H:%M", "%d/%m %H:%M",
     "%Y-%m-%d %I:%M%p", "%d/%m/%Y %I:%M%p", "%d/%m/%y %I:%M%p", "%d/%m %I:%M%p",
-    "%d/%m %I%p",
+    "%Y-%m-%d %I%p", "%d/%m/%Y %I%p", "%d/%m/%y %I%p", "%d/%m %I%p",
 )
+
+TIME_ONLY_FORMATS = ("%H:%M", "%I:%M%p", "%I%p")
+DATE_ONLY_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y", "%d/%m")
+
+# separators between start and end of a range ("-" alone would break ISO dates)
+RANGE_SEPARATORS = (" to ", " until ", " till ", " - ", " — ", " – ")
+
+
+def _clean(text: str) -> str:
+    return " ".join(text.strip().lower().replace(".", ":").split())
 
 
 def parse_when(text: str) -> datetime | None:
-    t = " ".join(text.strip().lower().replace(".", ":").split())
+    t = _clean(text)
     for fmt in DATE_FORMATS:
         try:
             dt = datetime.strptime(t, fmt)
@@ -58,8 +68,69 @@ def parse_when(text: str) -> datetime | None:
     return None
 
 
+def _parse_end(text: str, start: datetime) -> datetime | None:
+    """The end of a range: a full date+time, a bare time, or a bare date."""
+    end = parse_when(text)
+    if end is not None:
+        return end
+    for fmt in TIME_ONLY_FORMATS:  # "10pm" — same day, or overnight into the next
+        try:
+            t = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        end = start.replace(hour=t.hour, minute=t.minute)
+        return end + timedelta(days=1) if end <= start else end
+    for fmt in DATE_ONLY_FORMATS:  # "25/7" — ends next day at the same time
+        try:
+            d = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        year = start.year if d.year == 1900 else d.year
+        end = start.replace(year=year, month=d.month, day=d.day)
+        return end.replace(year=end.year + 1) if end <= start else end
+    return None
+
+
+def parse_when_range(text: str):
+    """'24/7 7pm to 25/7 9pm' → (start, end); no end part → (start, None);
+    unreadable → None. The caller checks that end is after start."""
+    t = _clean(text)
+    start_s, end_s = t, None
+    for sep in RANGE_SEPARATORS:
+        if sep in t:
+            start_s, end_s = (part.strip() for part in t.split(sep, 1))
+            break
+    start = parse_when(start_s)
+    if start is None:
+        return None
+    if end_s is None:
+        return start, None
+    end = _parse_end(end_s, start)
+    if end is None:
+        return None
+    return start, end
+
+
 def event_dt(event) -> datetime:
     return datetime.strptime(event["event_time"], "%Y-%m-%d %H:%M").replace(tzinfo=config.TZ)
+
+
+def event_end_dt(event) -> datetime | None:
+    if not event["end_time"]:
+        return None
+    return datetime.strptime(event["end_time"], "%Y-%m-%d %H:%M").replace(tzinfo=config.TZ)
+
+
+def when_html(event) -> str:
+    """'Sat 25 Jul, 07:30 PM', plus the end for multi-day / timed events."""
+    start = event_dt(event)
+    end = event_end_dt(event)
+    text = start.strftime("%a %d %b, %I:%M %p")
+    if end is None:
+        return text
+    if end.date() == start.date():
+        return f"{text} – {end.strftime('%I:%M %p')}"
+    return f"{text} → {end.strftime('%a %d %b, %I:%M %p')}"
 
 
 def rsvp_keyboard(event_id: int) -> InlineKeyboardMarkup:
@@ -70,10 +141,9 @@ def rsvp_keyboard(event_id: int) -> InlineKeyboardMarkup:
 
 
 def event_text(event) -> str:
-    when = event_dt(event).strftime("%a %d %b %Y, %I:%M %p")
     lines = [
         f"📅 <b>{esc(event['title'])}</b>  (event #{event['id']})",
-        f"🕒 {when}",
+        f"🕒 {when_html(event)}",
         f"📍 {esc(event['location'])}",
     ]
     if event["description"]:
@@ -114,24 +184,38 @@ async def newevent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["title"] = update.message.text.strip()
     await update.message.reply_text(
-        "When is it?\nExamples: 2026-07-24 19:30 · 24/7/2026 19:30 · 24/7 7:30pm"
+        "When is it?\nExamples: 2026-07-24 19:30 · 24/7 7:30pm\n"
+        "Runs longer? Add the end: 24/7 7pm to 25/7 9pm · 24/7 7pm - 10pm"
     )
     return WHEN
 
 
 async def got_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    when = parse_when(update.message.text)
-    if when is None:
+    parsed = parse_when_range(update.message.text)
+    if parsed is None:
         await update.message.reply_text(
             "I couldn't read that date 😅 Try one of these:\n"
-            "2026-07-24 19:30 · 24/7/2026 19:30 · 24/7 7:30pm"
+            "2026-07-24 19:30 · 24/7 7:30pm\n"
+            "With an end: 24/7 7pm to 25/7 9pm · 24/7 7pm - 10pm"
         )
         return WHEN
+    when, end = parsed
     if when <= datetime.now(config.TZ):
         await update.message.reply_text("That time is in the past — try again.")
         return WHEN
+    if end is not None and end <= when:
+        await update.message.reply_text(
+            "The end is before the start 😅 Try again, e.g. 24/7 7pm to 25/7 9pm"
+        )
+        return WHEN
     context.user_data["when"] = when.strftime("%Y-%m-%d %H:%M")
-    await update.message.reply_text("Where is it?\nExample: GameHub Cafe, SS15 Subang")
+    context.user_data["end"] = end.strftime("%Y-%m-%d %H:%M") if end else None
+    got = when.strftime("%a %d %b %Y, %I:%M %p")
+    if end:
+        got += " → " + end.strftime("%a %d %b %Y, %I:%M %p")
+    await update.message.reply_text(
+        f"🕒 {got}\nWhere is it?\nExample: GameHub Cafe, SS15 Subang"
+    )
     return LOCATION
 
 
@@ -159,6 +243,7 @@ async def _post_event(update: Update, context, description) -> int:
         context.user_data["location"],
         description,
         update.effective_user.id,
+        end_time=context.user_data.get("end"),
     )
     event = db.get_event(event_id)
     msg = await context.bot.send_message(
@@ -240,9 +325,8 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = []
     for e in upcoming:
         going = sum(1 for r in db.get_rsvps(e["id"]) if r["answer"] == "going")
-        when = event_dt(e).strftime("%a %d %b, %I:%M %p")
-        lines.append(f"📅 <b>#{e['id']} {esc(e['title'])}</b> — {when} @ {esc(e['location'])} "
-                     f"({going} going)")
+        lines.append(f"📅 <b>#{e['id']} {esc(e['title'])}</b> — {when_html(e)} @ "
+                     f"{esc(e['location'])} ({going} going)")
     await dm_or_redirect(
         update, context,
         "<b>Upcoming events</b>\n" + "\n".join(lines), parse_mode=ParseMode.HTML
@@ -271,8 +355,7 @@ async def cancelevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if group_id:
         await context.bot.send_message(
             group_id,
-            f"❌ <b>Event cancelled:</b> {esc(event['title'])} "
-            f"({event_dt(event).strftime('%a %d %b, %I:%M %p')})",
+            f"❌ <b>Event cancelled:</b> {esc(event['title'])} ({when_html(event)})",
             parse_mode=ParseMode.HTML, **topic_kwargs("events"),
         )
     await update.message.reply_text(f"Event #{event_id} cancelled.")
@@ -290,7 +373,7 @@ async def _reminder_job(context: ContextTypes.DEFAULT_TYPE):
     await context.bot.send_message(
         group_id,
         f"⏰ <b>Reminder:</b> {esc(event['title'])} is {label}!\n"
-        f"🕒 {event_dt(event).strftime('%a %d %b, %I:%M %p')}\n"
+        f"🕒 {when_html(event)}\n"
         f"📍 {esc(event['location'])}\n"
         f"✅ {going} going so far — see the pinned post to RSVP.",
         parse_mode=ParseMode.HTML, **topic_kwargs("events"),

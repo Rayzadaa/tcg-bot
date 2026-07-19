@@ -46,6 +46,7 @@ def init_db():
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 title       TEXT NOT NULL,
                 event_time  TEXT NOT NULL,            -- ISO 'YYYY-MM-DD HH:MM' local time
+                end_time    TEXT,                     -- optional end, same format
                 location    TEXT NOT NULL,
                 description TEXT,
                 created_by  INTEGER NOT NULL,
@@ -100,6 +101,9 @@ def init_db():
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {ddl}")
+        event_cols = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
+        if "end_time" not in event_cols:
+            conn.execute("ALTER TABLE events ADD COLUMN end_time TEXT")
 
 
 # ---------- settings ----------
@@ -264,12 +268,12 @@ def seconds_since_last_report(user_id: int) -> float | None:
 
 # ---------- events ----------
 
-def add_event(title, event_time, location, description, created_by) -> int:
+def add_event(title, event_time, location, description, created_by, end_time=None) -> int:
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO events (title, event_time, location, description, created_by) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (title, event_time, location, description, created_by),
+            "INSERT INTO events (title, event_time, end_time, location, description, "
+            "created_by) VALUES (?, ?, ?, ?, ?, ?)",
+            (title, event_time, end_time, location, description, created_by),
         )
         return cur.lastrowid
 
