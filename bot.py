@@ -95,6 +95,9 @@ def main():
         Application.builder()
         .token(config.CONFIG["bot_token"])
         .post_init(post_init)
+        # handle updates in parallel — otherwise one slow API call (a DM, a
+        # delete, a pin) blocks every other message and the bot feels laggy
+        .concurrent_updates(True)
         .build()
     )
 

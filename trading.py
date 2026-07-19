@@ -142,6 +142,7 @@ async def _start_listing(update: Update, context, kind: str) -> int:
                 f"everything together. Send /mylistings to manage your current listings."
             )
             return ConversationHandler.END
+    context.user_data.clear()
     context.user_data["kind"] = kind
     context.user_data["items"] = []
     verb = {"sell": "selling", "trade": "trading away", "buy": "looking to buy"}[kind]
@@ -286,6 +287,27 @@ async def _post_listing(update: Update, context) -> int:
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
     await update.message.reply_text("Cancelled.")
+    return ConversationHandler.END
+
+
+async def conv_interrupted(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Another command arrived mid-flow: drop the draft so it can't eat messages."""
+    context.user_data.clear()
+    await update.message.reply_text(
+        "That command cancelled your listing draft 🙂 Send it again now to run it, "
+        "or /sell, /trade, /buy to start a new listing."
+    )
+    return ConversationHandler.END
+
+
+async def conv_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    try:
+        await update.effective_message.reply_text(
+            "⌛ Your listing draft timed out — send /sell, /trade or /buy to start again."
+        )
+    except Exception:
+        pass
     return ConversationHandler.END
 
 
@@ -616,8 +638,14 @@ def register(application):
                 MessageHandler(filters.PHOTO, got_photo),
                 CommandHandler("skip", skip_photo),
             ],
+            ConversationHandler.TIMEOUT: [MessageHandler(filters.ALL, conv_timeout)],
         },
-        fallbacks=[CommandHandler("cancel", cancel)],
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            # any other command ends the draft instead of silently eating messages
+            MessageHandler(filters.COMMAND, conv_interrupted),
+        ],
+        conversation_timeout=15 * 60,
     )
     application.add_handler(conv)
     application.add_handler(CommandHandler("listings", listings_cmd))

@@ -18,7 +18,9 @@ from helpers import (
     display_name,
     dm_or_redirect,
     esc,
+    group_cleanup_note,
     is_group_admin,
+    mention,
     require_setup,
     topic_kwargs,
 )
@@ -32,12 +34,27 @@ RSVP_BUTTONS = [
 ]
 
 
+DATE_FORMATS = (
+    "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%y %H:%M", "%d/%m %H:%M",
+    "%Y-%m-%d %I:%M%p", "%d/%m/%Y %I:%M%p", "%d/%m/%y %I:%M%p", "%d/%m %I:%M%p",
+    "%d/%m %I%p",
+)
+
+
 def parse_when(text: str) -> datetime | None:
-    for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M"):
+    t = " ".join(text.strip().lower().replace(".", ":").split())
+    for fmt in DATE_FORMATS:
         try:
-            return datetime.strptime(text.strip(), fmt).replace(tzinfo=config.TZ)
+            dt = datetime.strptime(t, fmt)
         except ValueError:
             continue
+        if dt.year == 1900:  # a year-less format: assume this year, or next if passed
+            now = datetime.now(config.TZ)
+            when = dt.replace(year=now.year, tzinfo=config.TZ)
+            if when <= now:
+                when = when.replace(year=now.year + 1)
+            return when
+        return dt.replace(tzinfo=config.TZ)
     return None
 
 
@@ -74,16 +91,20 @@ def event_text(event) -> str:
 # ---------- create event conversation ----------
 
 async def newevent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.effective_chat.type != "private":
+        user = update.effective_user
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — let's build the event in DM: "
+            f"tap @{context.bot.username} and send /newevent there.",
+        )
+        return ConversationHandler.END
     if await require_setup(update) is None:
         return ConversationHandler.END
     if not await is_group_admin(context, update.effective_user.id):
         await update.message.reply_text("Only group admins can create events.")
         return ConversationHandler.END
-    if update.effective_chat.type != "private":
-        await update.message.reply_text(
-            "Let's do this in private — tap my name and send /newevent there."
-        )
-        return ConversationHandler.END
+    context.user_data.clear()
     await update.message.reply_text(
         "What's the event called?\nExample: Friday Night Locals\n\n(/cancel to stop)"
     )
@@ -93,7 +114,7 @@ async def newevent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["title"] = update.message.text.strip()
     await update.message.reply_text(
-        "When is it? Use YYYY-MM-DD HH:MM (24h)\nExample: 2026-07-24 19:30"
+        "When is it?\nExamples: 2026-07-24 19:30 · 24/7/2026 19:30 · 24/7 7:30pm"
     )
     return WHEN
 
@@ -102,7 +123,8 @@ async def got_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     when = parse_when(update.message.text)
     if when is None:
         await update.message.reply_text(
-            "I couldn't read that date. Please use YYYY-MM-DD HH:MM, e.g. 2026-07-24 19:30"
+            "I couldn't read that date 😅 Try one of these:\n"
+            "2026-07-24 19:30 · 24/7/2026 19:30 · 24/7 7:30pm"
         )
         return WHEN
     if when <= datetime.now(config.TZ):
@@ -158,6 +180,27 @@ async def _post_event(update: Update, context, description) -> int:
 async def cancel_conv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
     await update.message.reply_text("Cancelled.")
+    return ConversationHandler.END
+
+
+async def conv_interrupted(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Another command arrived mid-flow: drop the draft so it can't eat messages."""
+    context.user_data.clear()
+    await update.message.reply_text(
+        "That command cancelled the event draft 🙂 Send it again now to run it, "
+        "or /newevent to restart."
+    )
+    return ConversationHandler.END
+
+
+async def conv_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    try:
+        await update.effective_message.reply_text(
+            "⌛ Event creation timed out — send /newevent to start again."
+        )
+    except Exception:
+        pass
     return ConversationHandler.END
 
 
@@ -284,8 +327,14 @@ def register(application):
                 MessageHandler(filters.TEXT & ~filters.COMMAND, got_description),
                 CommandHandler("skip", skip_description),
             ],
+            ConversationHandler.TIMEOUT: [MessageHandler(filters.ALL, conv_timeout)],
         },
-        fallbacks=[CommandHandler("cancel", cancel_conv)],
+        fallbacks=[
+            CommandHandler("cancel", cancel_conv),
+            # any other command ends the draft instead of silently eating messages
+            MessageHandler(filters.COMMAND, conv_interrupted),
+        ],
+        conversation_timeout=15 * 60,
     )
     application.add_handler(conv)
     application.add_handler(CommandHandler("events", events_cmd))
