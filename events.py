@@ -1,4 +1,5 @@
 """Events: /newevent flow (admins), RSVP buttons, reminders, /events list."""
+import re
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -34,32 +35,68 @@ RSVP_BUTTONS = [
 ]
 
 
-DATE_FORMATS = (
-    "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d/%m/%y %H:%M", "%d/%m %H:%M",
-    "%Y-%m-%d %I:%M%p", "%d/%m/%Y %I:%M%p", "%d/%m/%y %I:%M%p", "%d/%m %I:%M%p",
-    "%Y-%m-%d %I%p", "%d/%m/%Y %I%p", "%d/%m/%y %I%p", "%d/%m %I%p",
+_DATE_PARTS = (
+    "%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y", "%d/%m",
+    "%d %b %Y", "%d %B %Y", "%d %b", "%d %B", "%b %d", "%B %d",
 )
-
 TIME_ONLY_FORMATS = ("%H:%M", "%I:%M%p", "%I%p")
-DATE_ONLY_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y", "%d/%m")
+DATE_FORMATS = tuple(f"{d} {t}" for d in _DATE_PARTS for t in TIME_ONLY_FORMATS)
 
-# separators between start and end of a range ("-" alone would break ISO dates)
-RANGE_SEPARATORS = (" to ", " until ", " till ", " - ", " — ", " – ")
+WEEKDAYS = {
+    "mon": 0, "monday": 0, "tue": 1, "tues": 1, "tuesday": 1,
+    "wed": 2, "wednesday": 2, "thu": 3, "thur": 3, "thurs": 3, "thursday": 3,
+    "fri": 4, "friday": 4, "sat": 5, "saturday": 5, "sun": 6, "sunday": 6,
+}
 
 
 def _clean(text: str) -> str:
-    return " ".join(text.strip().lower().replace(".", ":").split())
+    return " ".join(text.strip().lower().replace(".", ":").replace(",", " ").split())
+
+
+def _parse_time(text: str) -> datetime | None:
+    for fmt in TIME_ONLY_FORMATS:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def parse_when(text: str) -> datetime | None:
     t = _clean(text)
+    now = datetime.now(config.TZ)
+
+    # relative day words: today, tomorrow/tmr, weekday names, "next <weekday>"
+    word, _, rest = t.partition(" ")
+    force_next = False
+    if word == "next" and rest:
+        word, _, rest = rest.partition(" ")
+        force_next = True
+    day, is_weekday = None, False
+    if word == "today":
+        day = now
+    elif word in ("tomorrow", "tmr", "tmrw"):
+        day = now + timedelta(days=1)
+    elif word in WEEKDAYS:
+        ahead = (WEEKDAYS[word] - now.weekday()) % 7
+        if force_next and ahead == 0:
+            ahead = 7
+        day, is_weekday = now + timedelta(days=ahead), True
+    if day is not None:
+        tm = _parse_time(rest) if rest else None
+        if tm is None:
+            return None
+        when = day.replace(hour=tm.hour, minute=tm.minute, second=0, microsecond=0)
+        if is_weekday and when <= now:  # "sat 2pm" said on a Saturday evening
+            when += timedelta(days=7)
+        return when
+
     for fmt in DATE_FORMATS:
         try:
             dt = datetime.strptime(t, fmt)
         except ValueError:
             continue
         if dt.year == 1900:  # a year-less format: assume this year, or next if passed
-            now = datetime.now(config.TZ)
             when = dt.replace(year=now.year, tzinfo=config.TZ)
             if when <= now:
                 when = when.replace(year=now.year + 1)
@@ -73,14 +110,11 @@ def _parse_end(text: str, start: datetime) -> datetime | None:
     end = parse_when(text)
     if end is not None:
         return end
-    for fmt in TIME_ONLY_FORMATS:  # "10pm" — same day, or overnight into the next
-        try:
-            t = datetime.strptime(text, fmt)
-        except ValueError:
-            continue
+    t = _parse_time(text)  # "10pm" — same day, or overnight into the next
+    if t is not None:
         end = start.replace(hour=t.hour, minute=t.minute)
         return end + timedelta(days=1) if end <= start else end
-    for fmt in DATE_ONLY_FORMATS:  # "25/7" — ends next day at the same time
+    for fmt in _DATE_PARTS:  # "25/7" — ends next day at the same time
         try:
             d = datetime.strptime(text, fmt)
         except ValueError:
@@ -91,24 +125,34 @@ def _parse_end(text: str, start: datetime) -> datetime | None:
     return None
 
 
-def parse_when_range(text: str):
-    """'24/7 7pm to 25/7 9pm' → (start, end); no end part → (start, None);
-    unreadable → None. The caller checks that end is after start."""
-    t = _clean(text)
-    start_s, end_s = t, None
-    for sep in RANGE_SEPARATORS:
-        if sep in t:
-            start_s, end_s = (part.strip() for part in t.split(sep, 1))
-            break
+def _parse_pair(start_s: str, end_s: str):
+    if not start_s or not end_s:
+        return None
     start = parse_when(start_s)
     if start is None:
         return None
-    if end_s is None:
-        return start, None
     end = _parse_end(end_s, start)
     if end is None:
         return None
     return start, end
+
+
+def parse_when_range(text: str):
+    """'24/7 7pm to 25/7 9pm' → (start, end); no end part → (start, None);
+    unreadable → None. The caller checks that end is after start."""
+    t = _clean(text)
+    for sep in (" to ", " until ", " till "):
+        if sep in t:
+            pair = _parse_pair(*(p.strip() for p in t.split(sep, 1)))
+            if pair:
+                return pair
+    # dashes also appear inside ISO dates, so try each dash as the split point
+    for m in re.finditer(r"\s*[-–—]\s*", t):
+        pair = _parse_pair(t[:m.start()].strip(), t[m.end():].strip())
+        if pair:
+            return pair
+    start = parse_when(t)
+    return (start, None) if start is not None else None
 
 
 def event_dt(event) -> datetime:
@@ -184,8 +228,9 @@ async def newevent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 async def got_title(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["title"] = update.message.text.strip()
     await update.message.reply_text(
-        "When is it?\nExamples: 2026-07-24 19:30 · 24/7 7:30pm\n"
-        "Runs longer? Add the end: 24/7 7pm to 25/7 9pm · 24/7 7pm - 10pm"
+        "When is it?\n"
+        "Examples: 24/7 7:30pm · 26 July 7pm · tomorrow 7pm · sat 2pm\n"
+        "Runs longer? Add the end: 24/7 7pm-10pm · 24/7 7pm to 25/7 9pm"
     )
     return WHEN
 
@@ -195,8 +240,8 @@ async def got_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if parsed is None:
         await update.message.reply_text(
             "I couldn't read that date 😅 Try one of these:\n"
-            "2026-07-24 19:30 · 24/7 7:30pm\n"
-            "With an end: 24/7 7pm to 25/7 9pm · 24/7 7pm - 10pm"
+            "24/7 7:30pm · 26 July 7pm · tomorrow 7pm · sat 2pm\n"
+            "With an end: 24/7 7pm-10pm · 24/7 7pm to 25/7 9pm"
         )
         return WHEN
     when, end = parsed
