@@ -41,6 +41,7 @@ events with RSVP + reminders, and group admin tools.
 | `/report [reason]` | anyone | reply to a post, or DM | scam/bait report DM'd to all admins with forwarded evidence; command is deleted so the reporter stays anonymous |
 | `/events` | anyone | anywhere | upcoming events with RSVP counts (answered by DM from the group) |
 | `/newevent` | admins | DM | create event → posted + pinned with RSVP buttons |
+| `/editevent <id>` | admins | DM | edit title/time/location/details; group post updates, time changes are announced |
 | `/cancelevent <id>` | admins | anywhere | cancel an event |
 | `/rules` | anyone | anywhere | show rules (answered by DM from the group) |
 | `/setrules <text>`, `/setwelcome <text>` | admins | anywhere | customise texts (`{name}` = new member) |

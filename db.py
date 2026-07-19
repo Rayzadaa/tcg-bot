@@ -278,6 +278,19 @@ def add_event(title, event_time, location, description, created_by, end_time=Non
         return cur.lastrowid
 
 
+def update_event_fields(event_id: int, **fields):
+    """Updates whitelisted event columns; None values clear the column."""
+    allowed = ("title", "event_time", "end_time", "location", "description")
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    if not sets:
+        return
+    assignments = ", ".join(f"{k} = ?" for k in sets)
+    with get_conn() as conn:
+        conn.execute(
+            f"UPDATE events SET {assignments} WHERE id = ?", (*sets.values(), event_id)
+        )
+
+
 def set_event_message(event_id: int, message_id: int):
     with get_conn() as conn:
         conn.execute("UPDATE events SET message_id = ? WHERE id = ?", (message_id, event_id))

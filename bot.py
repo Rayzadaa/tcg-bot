@@ -55,6 +55,7 @@ Giveaways: tap «🎉 Join» on the giveaway post.
 ADMIN_HELP = """
 <b>Admin commands</b>
 /newevent — create an event
+/editevent &lt;id&gt; — edit an event (updates the group post)
 /cancelevent &lt;id&gt; — cancel an event
 /giveaway &lt;prize&gt; — start a giveaway
 /draw &lt;id&gt; — pick a random winner

@@ -26,7 +26,7 @@ from helpers import (
     topic_kwargs,
 )
 
-TITLE, WHEN, LOCATION, DESCRIPTION = range(4)
+TITLE, WHEN, LOCATION, DESCRIPTION, EDIT_CHOOSE, EDIT_VALUE = range(6)
 
 RSVP_BUTTONS = [
     ("✅ Going", "going"),
@@ -318,7 +318,7 @@ async def conv_interrupted(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     context.user_data.clear()
     await update.message.reply_text(
         "That command cancelled the event draft 🙂 Send it again now to run it, "
-        "or /newevent to restart."
+        "or /newevent / /editevent to restart."
     )
     return ConversationHandler.END
 
@@ -327,11 +327,171 @@ async def conv_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     context.user_data.clear()
     try:
         await update.effective_message.reply_text(
-            "⌛ Event creation timed out — send /newevent to start again."
+            "⌛ That timed out — send /newevent or /editevent to start again."
         )
     except Exception:
         pass
     return ConversationHandler.END
+
+
+# ---------- edit an existing event ----------
+
+EDIT_PROMPTS = {
+    "title": "Send the new title:",
+    "when": "Send the new date & time:\n"
+            "Examples: 24/7 7:30pm · sat 2pm-6pm · 24/7 7pm to 25/7 9pm",
+    "location": "Send the new location:",
+    "description": "Send the new details (or /clear to remove them):",
+}
+
+
+def edit_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Title", callback_data="editf:title"),
+         InlineKeyboardButton("🕒 Date & time", callback_data="editf:when")],
+        [InlineKeyboardButton("📍 Location", callback_data="editf:location"),
+         InlineKeyboardButton("📝 Details", callback_data="editf:description")],
+        [InlineKeyboardButton("✅ Done", callback_data="editf:done")],
+    ])
+
+
+def edit_summary(event) -> str:
+    lines = [
+        f"✏️ <b>Editing event #{event['id']}</b>",
+        f"📅 {esc(event['title'])}",
+        f"🕒 {when_html(event)}",
+        f"📍 {esc(event['location'])}",
+    ]
+    if event["description"]:
+        lines.append(f"📝 {esc(event['description'])}")
+    lines.append("\nWhat do you want to change?")
+    return "\n".join(lines)
+
+
+async def _refresh_event_post(context, event):
+    """Re-renders the pinned group post so it matches the edited event."""
+    group_id = db.get_group_id()
+    if not group_id or not event["message_id"]:
+        return
+    try:
+        await context.bot.edit_message_text(
+            event_text(event), chat_id=group_id, message_id=event["message_id"],
+            parse_mode=ParseMode.HTML, reply_markup=rsvp_keyboard(event["id"]),
+        )
+    except Exception:
+        pass  # nothing changed, or the post is too old to edit
+
+
+def _reschedule(application, event):
+    for job in application.job_queue.jobs():
+        if job.name and job.name.startswith(f"event_{event['id']}_"):
+            job.schedule_removal()
+    schedule_reminders(application, event)
+
+
+async def editevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.effective_chat.type != "private":
+        user = update.effective_user
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /editevent there.",
+        )
+        return ConversationHandler.END
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can edit events.")
+        return ConversationHandler.END
+    if not context.args or not context.args[0].isdigit():
+        now = datetime.now(config.TZ)
+        upcoming = [e for e in db.active_events() if event_dt(e) >= now]
+        lines = [f"#{e['id']} {esc(e['title'])} — {when_html(e)}" for e in upcoming]
+        await update.message.reply_text(
+            "Usage: /editevent <id>\n\n" +
+            ("<b>Active events</b>\n" + "\n".join(lines) if lines else "No upcoming events."),
+            parse_mode=ParseMode.HTML,
+        )
+        return ConversationHandler.END
+    event = db.get_event(int(context.args[0]))
+    if event is None or event["status"] != "active":
+        await update.message.reply_text(f"No active event #{context.args[0]}.")
+        return ConversationHandler.END
+    context.user_data.clear()
+    context.user_data["edit_id"] = event["id"]
+    await update.message.reply_text(
+        edit_summary(event), parse_mode=ParseMode.HTML, reply_markup=edit_keyboard()
+    )
+    return EDIT_CHOOSE
+
+
+async def edit_field_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    field = query.data.split(":")[1]
+    if field == "done":
+        await query.edit_message_text("Done ✅ The group post is up to date.")
+        context.user_data.clear()
+        return ConversationHandler.END
+    context.user_data["edit_field"] = field
+    await query.edit_message_text(EDIT_PROMPTS[field])
+    return EDIT_VALUE
+
+
+async def _apply_edit(update, context, **fields) -> int:
+    event_id = context.user_data["edit_id"]
+    db.update_event_fields(event_id, **fields)
+    event = db.get_event(event_id)
+    await _refresh_event_post(context, event)
+    if "event_time" in fields:
+        _reschedule(context.application, event)
+        group_id = db.get_group_id()
+        if group_id:  # attendees won't notice a silent edit of the pinned post
+            await context.bot.send_message(
+                group_id,
+                f"✏️ <b>Updated:</b> {esc(event['title'])} is now {when_html(event)} "
+                f"— check the pinned post!",
+                parse_mode=ParseMode.HTML, **topic_kwargs("events"),
+            )
+    await update.effective_message.reply_text(
+        "Updated ✅\n\n" + edit_summary(event),
+        parse_mode=ParseMode.HTML, reply_markup=edit_keyboard(),
+    )
+    return EDIT_CHOOSE
+
+
+async def edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    field = context.user_data.get("edit_field")
+    text = update.message.text.strip()
+    if field == "when":
+        parsed = parse_when_range(text)
+        if parsed is None:
+            await update.message.reply_text(
+                "I couldn't read that date 😅 Try: 24/7 7:30pm · sat 2pm-6pm"
+            )
+            return EDIT_VALUE
+        when, end = parsed
+        if when <= datetime.now(config.TZ):
+            await update.message.reply_text("That time is in the past — try again.")
+            return EDIT_VALUE
+        if end is not None and end <= when:
+            await update.message.reply_text("The end is before the start 😅 Try again.")
+            return EDIT_VALUE
+        return await _apply_edit(
+            update, context,
+            event_time=when.strftime("%Y-%m-%d %H:%M"),
+            end_time=end.strftime("%Y-%m-%d %H:%M") if end else None,
+        )
+    if field == "title":
+        return await _apply_edit(update, context, title=text[:100])
+    if field == "location":
+        return await _apply_edit(update, context, location=text[:150])
+    return await _apply_edit(update, context, description=text[:500])
+
+
+async def edit_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if context.user_data.get("edit_field") != "description":
+        await update.message.reply_text("Send the new text (or /cancel to stop).")
+        return EDIT_VALUE
+    return await _apply_edit(update, context, description=None)
 
 
 # ---------- RSVP ----------
@@ -464,7 +624,24 @@ def register(application):
         ],
         conversation_timeout=15 * 60,
     )
+    edit_conv = ConversationHandler(
+        entry_points=[CommandHandler("editevent", editevent_cmd)],
+        states={
+            EDIT_CHOOSE: [CallbackQueryHandler(edit_field_callback, pattern=r"^editf:")],
+            EDIT_VALUE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, edit_value),
+                CommandHandler("clear", edit_clear),
+            ],
+            ConversationHandler.TIMEOUT: [MessageHandler(filters.ALL, conv_timeout)],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel_conv),
+            MessageHandler(filters.COMMAND, conv_interrupted),
+        ],
+        conversation_timeout=15 * 60,
+    )
     application.add_handler(conv)
+    application.add_handler(edit_conv)
     application.add_handler(CommandHandler("events", events_cmd))
     application.add_handler(CommandHandler("cancelevent", cancelevent_cmd))
     application.add_handler(CallbackQueryHandler(rsvp_callback, pattern=r"^rsvp:\d+:(going|maybe|no)$"))
