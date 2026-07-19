@@ -10,7 +10,7 @@ import telegram
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.error import Conflict
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 import admin
 import config
@@ -94,6 +94,14 @@ async def version_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def unknown_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """DM-only, registered last: fires when no other handler knew the command."""
+    await update.message.reply_text(
+        "🤔 I don't recognise that command — maybe this build doesn't have it yet.\n"
+        "Send /help for what I can do, or /version to see which build is running."
+    )
+
+
 _conflict_note = {"ts": 0.0}
 
 
@@ -154,6 +162,10 @@ def main():
     guides.register(application)
     report.register(application)
     admin.register(application)
+    # keep this last in group 0: it only fires when nothing above matched
+    application.add_handler(
+        MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, unknown_cmd)
+    )
 
     print("Bot is running. Press Ctrl+C to stop.")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
