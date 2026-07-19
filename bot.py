@@ -3,9 +3,13 @@
 Run:  python bot.py
 """
 import logging
+import os
+import time
 
+import telegram
 from telegram import Update
 from telegram.constants import ParseMode
+from telegram.error import Conflict
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 import admin
@@ -75,6 +79,44 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
 
 
+# which build is actually running — key for debugging "it's not working"
+STARTED = time.time()
+BUILD = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "unknown")[:10]
+
+
+async def version_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    up = int(time.time() - STARTED)
+    await update.effective_message.reply_text(
+        f"🤖 build: {BUILD}\n"
+        f"up for: {up // 3600}h {up % 3600 // 60}m\n"
+        f"python-telegram-bot {telegram.__version__}"
+    )
+
+
+_conflict_note = {"ts": 0.0}
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logging.error("Error while handling an update", exc_info=context.error)
+    # Conflict = another process is polling with this same bot token
+    if isinstance(context.error, Conflict) and time.time() - _conflict_note["ts"] > 3600:
+        _conflict_note["ts"] = time.time()
+        owner = db.get_setting("owner_id")
+        if owner:
+            try:
+                await context.bot.send_message(
+                    int(owner),
+                    "⚠️ Another copy of me is running with this same bot token "
+                    "(for example Railway AND start_bot.bat on a PC at the same "
+                    "time). Telegram then splits messages randomly between the "
+                    "two copies, so commands lag and conversations break.\n\n"
+                    "Stop one of the copies — only one bot may run per token. "
+                    "Send /version to see which build answers.",
+                )
+            except Exception:
+                pass
+
+
 async def post_init(application: Application):
     events.reschedule_all(application)
     logging.info("Reminders rescheduled for active events.")
@@ -102,6 +144,9 @@ def main():
     )
 
     application.add_handler(CommandHandler(["start", "help"], start_cmd))
+    application.add_handler(CommandHandler("version", version_cmd))
+    application.add_error_handler(on_error)
+    logging.info("RyujinBot starting, build %s", BUILD)
     trading.register(application)
     events.register(application)
     giveaway.register(application)
