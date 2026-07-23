@@ -47,7 +47,7 @@ HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 Listings auto-close after 14 days — I'll DM you a renew button first.
 
 <b>Offers</b>
-Reply /offer 60 to any listing to negotiate — the amount stays private.
+Reply <b>Offer 60</b> (or /offer 60) to any listing to negotiate.
 The seller can accept, decline or counter; you'll get the response here.
 
 <b>Reputation &amp; wishlist</b>

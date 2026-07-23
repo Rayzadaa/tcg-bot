@@ -1,12 +1,25 @@
 """Shared helpers: admin checks, mentions, group guard, DM-redirect & self-deleting notes."""
 import html
+import re
 import time
 
-from telegram import Update, User
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 import db
+
+# plain-text "Offer 90" / "offer $90.50" replies on listings
+OFFER_TEXT_RE = re.compile(r"^offers?\s+s?\$?\s*(\d+(?:\.\d{1,2})?)\s*$", re.I)
+
+
+def start_chat_markup(context) -> InlineKeyboardMarkup:
+    """Deep-link button that opens the bot's DM with a Start prompt."""
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "💬 Start Chat with Bot", url=f"https://t.me/{context.bot.username}?start=go"
+        )
+    ]])
 
 _admin_cache = {"ts": 0.0, "ids": frozenset()}
 ADMIN_CACHE_SECONDS = 60
@@ -81,12 +94,13 @@ def schedule_delete(context, message, delay: int = HINT_DELETE_SECONDS):
         )
 
 
-async def group_cleanup_note(update: Update, context, note_text: str):
+async def group_cleanup_note(update: Update, context, note_text: str, reply_markup=None):
     """Posts a self-deleting note in the same group/topic, then deletes the command."""
     msg = update.effective_message
     thread = {"message_thread_id": msg.message_thread_id} if msg.message_thread_id else {}
     note = await context.bot.send_message(
-        msg.chat_id, note_text, parse_mode=ParseMode.HTML, **thread
+        msg.chat_id, note_text, parse_mode=ParseMode.HTML, reply_markup=reply_markup,
+        **thread,
     )
     schedule_delete(context, note)
     try:

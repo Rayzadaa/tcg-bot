@@ -14,6 +14,7 @@ import db
 import rep
 import wants
 from helpers import (
+    OFFER_TEXT_RE,
     display_name,
     dm_or_redirect,
     esc,
@@ -22,6 +23,7 @@ from helpers import (
     mention,
     require_setup,
     schedule_delete,
+    start_chat_markup,
     topic_kwargs,
 )
 
@@ -362,8 +364,11 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     user_is_admin = is_anon_admin or await is_group_admin(context, msg.from_user.id)
 
-    # claims-only mode: members may ONLY reply "claim" in the claim-sales topic
+    # claims-only mode: members may ONLY reply "claim" (or "offer <amount>",
+    # which the offers handler picks up next) in the claim-sales topic
     if kind == "claimsales" and not user_is_admin and db.get_setting("claimsonly", "on") == "on":
+        if is_reply and OFFER_TEXT_RE.match(text):
+            return  # handled by offers.text_offer_message (handler group 3)
         try:
             await msg.delete()
         except Exception:
@@ -470,16 +475,22 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
         dm_ok = False
 
     claimer = mention(user.id, display_name(user))
+    username = f" | @{user.username}" if user.username else ""
     if dm_ok:
-        note = "📩 Payment details sent to your DM!"
+        note = "📩 Cart &amp; payment details sent to your DM!"
     else:
         note = (
-            f"⚠️ I couldn't DM you — tap @{context.bot.username}, press <b>Start</b>, "
-            f"then send /paydetails to get the payment info."
+            f"Follow these steps to generate your invoice:\n"
+            f"🔹 PM @{context.bot.username}\n"
+            f"🔹 Send '/start' to our bot\n"
+            f"🔹 Then send /invoice to pay"
         )
     await msg.reply_text(
-        f"✅ <b>Claimed by {claimer}!</b> {note}", parse_mode=ParseMode.HTML
+        f"✅ <b>Claimed</b> by {claimer}{esc(username)}\nQty: x1\n\n{note}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=start_chat_markup(context),
     )
+    await edit_group_post_claimed(context, listing["id"])
 
 
 async def paydetails_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -559,6 +570,33 @@ async def mylistings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     if in_group:
         await group_cleanup_note(update, context, note)
+
+
+async def edit_group_post_claimed(context, listing_id: int):
+    """Stamps a bot-posted single listing 🔒 CLAIMED so browsers stop offering."""
+    listing = db.get_listing(listing_id)
+    group_id = db.get_group_id()
+    if (
+        listing is None or not group_id or not listing["message_id"]
+        or listing["source"] != "bot" or listing["status"] != "claimed"
+    ):
+        return
+    if len(db.listings_by_group_message(listing["message_id"])) > 1:
+        return  # multi-card posts re-render on close instead
+    text = "🔒 <b>CLAIMED</b> — pending payment\n" + listing_text(listing)
+    try:
+        if listing["photo_file_id"]:
+            await context.bot.edit_message_caption(
+                chat_id=group_id, message_id=listing["message_id"],
+                caption=text, parse_mode=ParseMode.HTML,
+            )
+        else:
+            await context.bot.edit_message_text(
+                text, chat_id=group_id, message_id=listing["message_id"],
+                parse_mode=ParseMode.HTML,
+            )
+    except Exception:
+        pass  # post may be too old to edit
 
 
 def _closed_markup(listing):

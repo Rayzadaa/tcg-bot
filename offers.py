@@ -25,15 +25,17 @@ from telegram.ext import (
 
 import db
 from helpers import (
+    OFFER_TEXT_RE,
     display_name,
-    dm_or_redirect,
     esc,
     get_admin_ids,
     group_cleanup_note,
     is_group_admin,
     mention,
+    schedule_delete,
+    start_chat_markup,
 )
-from trading import is_anon_listing
+from trading import edit_group_post_claimed, is_anon_listing
 
 COUNTER = 0  # conversation state for entering a counter amount
 
@@ -76,64 +78,23 @@ async def _may_act(context, listing, user_id: int) -> bool:
     return is_anon_listing(listing) and await is_group_admin(context, user_id)
 
 
-# ---------- making an offer ----------
+# ---------- making an offer (shared core) ----------
 
-async def offer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    user = update.effective_user
-    in_group = update.effective_chat.type != "private"
-    args = context.args or []
-
-    async def respond(text):
-        if in_group:
-            await group_cleanup_note(update, context, text)
-        else:
-            await msg.reply_text(text, parse_mode=ParseMode.HTML)
-
-    if in_group:
-        reply = msg.reply_to_message
-        listing = None
-        if reply is not None and reply.message_id != msg.message_thread_id:
-            listing = db.find_listing_by_message(reply.message_id)
-        amount = _amount(args[0]) if args else None
-        if listing is None or amount is None:
-            await respond(
-                "💰 To make an offer, <b>reply to the listing</b> with "
-                "/offer &lt;amount&gt; — e.g. /offer 60. The amount stays private."
-            )
-            return
-    else:
-        if len(args) < 2 or not args[0].lstrip("#").isdigit():
-            await respond(
-                "Usage: /offer &lt;listing #&gt; &lt;amount&gt;\nExample: /offer 12 60\n"
-                "Or reply /offer 60 to a listing in the group."
-            )
-            return
-        listing = db.get_listing(int(args[0].lstrip("#")))
-        amount = _amount(args[1])
-        if listing is None:
-            await respond("No such listing.")
-            return
-        if amount is None:
-            await respond("I couldn't read that amount — try /offer 12 60")
-            return
-
+async def _place_offer(context, listing, user, amount) -> tuple[bool, str, bool]:
+    """Runs all guards, records the offer and notifies the seller side.
+    Returns (ok, buyer-facing HTML text, show a Start-Chat button)."""
     if listing["status"] != "open":
-        await respond(f"Listing #{listing['id']} is no longer open.")
-        return
+        return False, f"Listing #{listing['id']} is no longer open.", False
     if listing["user_id"] == user.id:
-        await respond("That's your own listing 😄")
-        return
+        return False, "That's your own listing 😄", False
     if db.pending_offer(listing["id"], user.id):
-        await respond(
+        return False, (
             f"You already have an offer pending on listing #{listing['id']} — "
             f"wait for the seller to respond."
-        )
-        return
+        ), False
     elapsed = db.seconds_since_last_offer(user.id)
     if elapsed is not None and elapsed < OFFER_COOLDOWN_SECONDS:
-        await respond("⏳ Easy there — wait a couple of minutes between offers.")
-        return
+        return False, "⏳ Easy there — wait a couple of minutes between offers.", False
 
     offer_id = db.add_offer(listing["id"], user.id, display_name(user), amount)
     # responses arrive by DM, so the buyer must be reachable before we proceed
@@ -146,14 +107,12 @@ async def offer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception:
         db.set_offer_status(offer_id, "withdrawn")
-        await respond(
-            f"👋 {mention(user.id, display_name(user))} — press <b>Start</b> on "
-            f"@{context.bot.username} first so the seller's response can reach you, "
-            f"then make your offer again."
-        )
-        return
+        return False, (
+            f"👋 {mention(user.id, display_name(user))} — tap <b>Start Chat with Bot</b> "
+            f"below and press <b>Start</b> so the response can reach you, then send "
+            f"your offer again."
+        ), True
 
-    offer = db.get_offer(offer_id)
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Accept", callback_data=f"ofr:{offer_id}:acc"),
         InlineKeyboardButton("↩️ Counter", callback_data=f"ofr:{offer_id}:ctr"),
@@ -184,11 +143,98 @@ async def offer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             pass
-        return
+        return False, "⚠️ The seller can't be reached right now — try again later.", False
+    if _is_shop(listing):
+        return True, "✅ <b>Offer</b> sent for admin review!", True
+    return True, "✅ <b>Offer</b> sent — the seller will respond privately!", True
+
+
+async def offer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    user = update.effective_user
+    in_group = update.effective_chat.type != "private"
+    args = context.args or []
+
+    async def respond(text, markup=None):
+        if in_group:
+            await group_cleanup_note(update, context, text, reply_markup=markup)
+        else:
+            await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
     if in_group:
-        await group_cleanup_note(
-            update, context, "📨 Offer sent privately — the seller will respond by DM!"
+        reply = msg.reply_to_message
+        listing = None
+        if reply is not None and reply.message_id != msg.message_thread_id:
+            listing = db.find_listing_by_message(reply.message_id)
+        amount = _amount(args[0]) if args else None
+        if listing is None or amount is None:
+            await respond(
+                "💰 To make an offer, <b>reply to the listing</b> with "
+                "Offer &lt;amount&gt; — e.g. Offer 60."
+            )
+            return
+    else:
+        if len(args) < 2 or not args[0].lstrip("#").isdigit():
+            await respond(
+                "Usage: /offer &lt;listing #&gt; &lt;amount&gt;\nExample: /offer 12 60\n"
+                "Or reply 'Offer 60' to a listing in the group."
+            )
+            return
+        listing = db.get_listing(int(args[0].lstrip("#")))
+        amount = _amount(args[1])
+        if listing is None:
+            await respond("No such listing.")
+            return
+        if amount is None:
+            await respond("I couldn't read that amount — try /offer 12 60")
+            return
+
+    ok, text, show_button = await _place_offer(context, listing, user, amount)
+    markup = start_chat_markup(context) if show_button else None
+    if in_group:
+        await respond(
+            "📨 Offer sent privately — the seller will respond by DM!" if ok else text,
+            markup=None if ok else markup,
         )
+    elif not ok:
+        await respond(text, markup=markup)
+
+
+async def text_offer_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Plain 'Offer 90' replies on listing posts — the comment-to-buy flow."""
+    msg = update.effective_message
+    group_id = db.get_group_id()
+    if (
+        msg is None or group_id is None or update.effective_chat.id != group_id
+        or msg.from_user is None or msg.from_user.is_bot
+        or msg.reply_to_message is None
+        or msg.reply_to_message.message_id == msg.message_thread_id
+    ):
+        return
+    m = OFFER_TEXT_RE.match((msg.text or "").strip())
+    if not m:
+        return
+    listing = db.find_listing_by_message(msg.reply_to_message.message_id)
+    if listing is None:
+        return
+    amount = _amount(m.group(1))
+    if amount is None:
+        return
+    ok, text, show_button = await _place_offer(context, listing, msg.from_user, amount)
+    try:
+        reply = await msg.reply_text(
+            text, parse_mode=ParseMode.HTML,
+            reply_markup=start_chat_markup(context) if show_button else None,
+        )
+    except Exception:
+        return
+    if not ok:
+        # failed attempts tidy themselves away; successful ones stay visible
+        schedule_delete(context, reply, delay=120)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
 
 
 # ---------- seller: accept / decline ----------
@@ -255,6 +301,7 @@ async def seller_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
     await query.answer("Accepted!")
+    await edit_group_post_claimed(context, listing["id"])
     try:
         await query.edit_message_text(
             f"✅ Accepted <b>${offer['amount']:.2f}</b> from "
@@ -387,6 +434,7 @@ async def buyer_counter_action(update: Update, context: ContextTypes.DEFAULT_TYP
                            show_alert=True)
         return
     await query.answer("Accepted!")
+    await edit_group_post_claimed(context, listing["id"])
     try:
         await query.edit_message_text(
             f"✅ You accepted the counter offer of <b>${price:.2f}</b>!\n\n"
@@ -425,4 +473,13 @@ def register(application):
     application.add_handler(CallbackQueryHandler(seller_action, pattern=r"^ofr:\d+:(acc|dec)$"))
     application.add_handler(
         CallbackQueryHandler(buyer_counter_action, pattern=r"^ofc:\d+:(acc|dec)$")
+    )
+    # group=3: runs after the marketplace handler (group 2), which leaves
+    # "Offer 90" replies in place for this to pick up
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND & filters.REPLY,
+            text_offer_message,
+        ),
+        group=3,
     )
