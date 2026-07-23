@@ -1,4 +1,6 @@
 """Trading: /sell and /trade guided flows (in DM), listings browse/search/close."""
+import re
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -83,6 +85,52 @@ def bundle_text(listings) -> str:
     if open_count == 0:
         lines.insert(0, "✅ <b>ALL SOLD / CLOSED</b>")
     return "\n".join(lines)
+
+
+# ---------- structured claim-sales template ----------
+
+CLAIM_TEMPLATE = "Card: \nPrice: S$\nGrade: \nDetails: "
+
+# label -> which field it fills; first match wins, case-insensitive
+_FIELD_LABELS = {
+    "card": ("card", "name", "item", "product", "title"),
+    "price": ("price", "asking", "cost", "value"),
+    "grade": ("grade", "slab", "cert", "graded"),
+    "details": ("details", "detail", "condition", "set", "notes", "note", "desc"),
+}
+_LABEL_LINE = re.compile(r"^[^\w]*([A-Za-z][A-Za-z ]*?)\s*[:\-]\s*(.*)$")
+
+
+def parse_listing_fields(text: str):
+    """Read a labelled template (Card:/Price:/Grade:/Details:).
+    Returns (card, details, price_or_want) or None if it isn't templated."""
+    fields = {}
+    for raw in text.splitlines():
+        m = _LABEL_LINE.match(raw.strip())
+        if not m:
+            continue
+        label, value = m.group(1).strip().lower(), m.group(2).strip()
+        for key, aliases in _FIELD_LABELS.items():
+            if label in aliases and key not in fields:
+                fields[key] = value
+                break
+    if not fields.get("card"):
+        return None  # no recognisable card line -> fall back to plain parsing
+
+    card = fields["card"][:80]
+    price = fields.get("price", "").strip()
+    if price:
+        num = re.search(r"\d+(?:\.\d{1,2})?", price)
+        # normalise a bare number to S$ so the cart/invoice can total it
+        if num and not re.search(r"[$]|sgd", price, re.I):
+            price = f"S${num.group(0)}"
+    detail_bits = []
+    if fields.get("grade"):
+        detail_bits.append(f"Grade: {fields['grade']}")
+    if fields.get("details"):
+        detail_bits.append(fields["details"])
+    details = " | ".join(detail_bits)[:200] or "see post"
+    return card, details, price
 
 
 def listing_line(listing) -> str:
@@ -405,16 +453,21 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             schedule_delete(context, warn)
             return
 
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    card = (lines[0] if lines else "(photo listing)")[:80]
-    details = " ".join(lines[1:])[:200] if len(lines) > 1 else "see post"
+    parsed = parse_listing_fields(text) if text else None
+    if parsed:
+        card, details, price_or_want = parsed
+    else:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        card = (lines[0] if lines else "(photo listing)")[:80]
+        details = " ".join(lines[1:])[:200] if len(lines) > 1 else "see post"
+        price_or_want = ""
 
     if is_anon_admin:
         seller_id, seller_name = group_id, "Admin Team"
     else:
         seller_id, seller_name = msg.from_user.id, display_name(msg.from_user)
     listing_id = db.add_listing(
-        seller_id, seller_name, listing_kind, card, details, "", photo,
+        seller_id, seller_name, listing_kind, card, details, price_or_want, photo,
         source="member", source_message_id=msg.message_id,
         shop=1 if kind == "claimsales" else 0,
     )
@@ -431,6 +484,30 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await wants.notify_matches(context, [db.get_listing(listing_id)], msg.message_id)
     except Exception:
         pass
+
+
+async def claimtemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Gives admins a copy-paste template for claim-sales posts."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await dm_or_redirect(update, context, "Only admins post claim sales 🙂")
+        return
+    await dm_or_redirect(
+        update, context,
+        "🃏 <b>Claim-sales post template</b>\n\n"
+        "1️⃣ Take a clear photo of the card / slab.\n"
+        "2️⃣ Paste this as the photo's <b>caption</b> and fill it in:\n\n"
+        f"<pre>{esc(CLAIM_TEMPLATE)}</pre>\n"
+        "3️⃣ Post it in the Claim Sales topic — I'll auto-capture it as a numbered "
+        "listing.\n\n"
+        "<b>Example</b>\n"
+        "<pre>Card: Pikachu V #5 25th Anniv\n"
+        "Price: S$110\n"
+        "Grade: PSA 10\n"
+        "Details: 25th Anniv Golden Box</pre>\n"
+        "💡 Keep a <b>$ amount</b> on the Price line so buyers' carts total "
+        "automatically. Members buy by replying <b>Claim</b> or <b>Offer 90</b>.",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
@@ -784,6 +861,7 @@ def register(application):
     )
     application.add_handler(conv)
     application.add_handler(CommandHandler("listings", listings_cmd))
+    application.add_handler(CommandHandler(["claimtemplate", "template"], claimtemplate_cmd))
     application.add_handler(CommandHandler("search", search_cmd))
     application.add_handler(CommandHandler("mylistings", mylistings_cmd))
     application.add_handler(CommandHandler("paydetails", paydetails_cmd))

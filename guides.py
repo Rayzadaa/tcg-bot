@@ -11,6 +11,8 @@ GUIDES = {
         "🃏 <b>CLAIM SALES — HOW IT WORKS</b>\n\n"
         "⚠️ <b>Admin-only sales topic.</b> Only admins post cards &amp; slabs here.\n"
         "Members can't chat in this topic — the only reply allowed is <b>claim</b>.\n\n"
+        "<b>Admins:</b> send /claimtemplate for the post format (photo + "
+        "Card / Price / Grade / Details).\n\n"
         "<b>How to buy</b>\n"
         "1️⃣ See a card you want? Reply <b>claim</b> to that post.\n"
         "💰 Or negotiate: reply <b>Offer 60</b> — it goes privately to the admins.\n"
