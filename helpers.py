@@ -54,6 +54,14 @@ def display_name(user: User) -> str:
     return user.full_name or user.first_name or str(user.id)
 
 
+def message_link(group_id: int, message_id: int) -> str | None:
+    """Deep link to a supergroup message (t.me/c/<internal id>/<message id>)."""
+    gid = str(group_id)
+    if not gid.startswith("-100"):
+        return None
+    return f"https://t.me/c/{gid[4:]}/{message_id}"
+
+
 HINT_DELETE_SECONDS = 60
 
 

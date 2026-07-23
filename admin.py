@@ -27,6 +27,7 @@ TOPIC_KEYS = {
     "welcome": "welcome messages & member verification (e.g. your Welcome topic)",
     "events": "events, RSVP posts & reminders (e.g. your Announcement topic)",
     "giveaway": "giveaways & winner announcements (e.g. your Giveaway topic)",
+    "digest": "the weekly Sunday digest post (defaults to General)",
 }
 
 DEFAULT_WELCOME = (
@@ -306,6 +307,29 @@ async def postlimit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   default="on")
 
 
+async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Admins only.")
+        return
+    arg = context.args[0].lower() if context.args else ""
+    if arg == "off":
+        db.set_setting("expiry_days", "off")
+        await update.message.reply_text("Listing auto-expiry turned off ✅")
+    elif arg.isdigit() and int(arg) >= 2:
+        db.set_setting("expiry_days", arg)
+        await update.message.reply_text(
+            f"Listings now auto-close after {arg} days (sellers get a renewal "
+            f"reminder a day before) ✅"
+        )
+    else:
+        current = db.get_setting("expiry_days", "14")
+        await update.message.reply_text(
+            f"Listing auto-expiry: {current}"
+            + ("" if current == "off" else " days")
+            + "\nUsage: /expiry 14 or /expiry off (minimum 2 days)"
+        )
+
+
 async def setpayment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
         await update.message.reply_text("Only group admins can set payment instructions.")
@@ -378,6 +402,7 @@ def register(application):
     application.add_handler(CommandHandler("autolist", autolist_cmd))
     application.add_handler(CommandHandler("claimsonly", claimsonly_cmd))
     application.add_handler(CommandHandler("postlimit", postlimit_cmd))
+    application.add_handler(CommandHandler("expiry", expiry_cmd))
     application.add_handler(CommandHandler("setpayment", setpayment_cmd))
     application.add_handler(CommandHandler("reopen", reopen_cmd))
     application.add_handler(

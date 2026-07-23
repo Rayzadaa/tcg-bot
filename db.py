@@ -71,6 +71,35 @@ def init_db():
                 PRIMARY KEY (giveaway_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS deals (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                listing_id  INTEGER NOT NULL,
+                seller_id   INTEGER NOT NULL,
+                seller_name TEXT NOT NULL,
+                buyer_id    INTEGER NOT NULL,
+                buyer_name  TEXT NOT NULL,
+                status      TEXT NOT NULL DEFAULT 'pending',  -- 'pending', 'confirmed', 'rejected'
+                created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS wants (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                user_name  TEXT NOT NULL,
+                term       TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS strikes (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                user_name  TEXT NOT NULL,
+                reason     TEXT,
+                by_admin   INTEGER NOT NULL,
+                by_name    TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS reports (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
                 reporter_id   INTEGER NOT NULL,
@@ -98,6 +127,8 @@ def init_db():
             ("source_message_id", "INTEGER"),
             ("claimed_by", "INTEGER"),
             ("claimed_by_name", "TEXT"),
+            ("renewed_at", "TEXT"),  # listing expiry clock reset
+            ("expire_warned", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {ddl}")
@@ -242,6 +273,176 @@ def user_open_listings(user_id: int):
 def close_listing(listing_id: int):
     with get_conn() as conn:
         conn.execute("UPDATE listings SET status = 'closed' WHERE id = ?", (listing_id,))
+
+
+# ---------- listing expiry ----------
+
+_AGE = "julianday('now') - julianday(COALESCE(renewed_at, created_at))"
+
+
+def listings_needing_expiry_warning(days: int):
+    """Open member listings a day away from expiry that haven't been warned."""
+    with get_conn() as conn:
+        return conn.execute(
+            f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 "
+            f"AND expire_warned = 0 AND {_AGE} >= ?",
+            (days - 1,),
+        ).fetchall()
+
+
+def listings_to_expire(days: int):
+    with get_conn() as conn:
+        return conn.execute(
+            f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 AND {_AGE} >= ?",
+            (days,),
+        ).fetchall()
+
+
+def mark_expire_warned(listing_id: int):
+    with get_conn() as conn:
+        conn.execute("UPDATE listings SET expire_warned = 1 WHERE id = ?", (listing_id,))
+
+
+def renew_listing(listing_id: int):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE listings SET renewed_at = datetime('now'), expire_warned = 0 "
+            "WHERE id = ? AND status = 'open'",
+            (listing_id,),
+        )
+
+
+def listings_since(days: int):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE user_id > 0 "
+            "AND julianday('now') - julianday(created_at) <= ? ORDER BY id DESC",
+            (days,),
+        ).fetchall()
+
+
+# ---------- deals (reputation) ----------
+
+def add_deal(listing_id, seller_id, seller_name, buyer_id, buyer_name,
+             status="pending") -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO deals (listing_id, seller_id, seller_name, buyer_id, "
+            "buyer_name, status) VALUES (?, ?, ?, ?, ?, ?)",
+            (listing_id, seller_id, seller_name, buyer_id, buyer_name, status),
+        )
+        return cur.lastrowid
+
+
+def get_deal(deal_id: int):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM deals WHERE id = ?", (deal_id,)).fetchone()
+
+
+def set_deal_status(deal_id: int, status: str) -> bool:
+    """Only moves deals out of 'pending'; returns False if already resolved."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE deals SET status = ? WHERE id = ? AND status = 'pending'",
+            (status, deal_id),
+        )
+        return cur.rowcount > 0
+
+
+def deals_for_listing(listing_id: int):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM deals WHERE listing_id = ? AND status != 'rejected'",
+            (listing_id,),
+        ).fetchall()
+
+
+def confirmed_deals_count(user_id: int) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM deals WHERE status = 'confirmed' "
+            "AND (seller_id = ? OR buyer_id = ?)",
+            (user_id, user_id),
+        ).fetchone()
+    return row["n"]
+
+
+# ---------- wants (wishlist) ----------
+
+def add_want(user_id, user_name, term) -> int | None:
+    """Returns the want id, or None if it's a duplicate or the user is at the cap."""
+    with get_conn() as conn:
+        dup = conn.execute(
+            "SELECT 1 FROM wants WHERE user_id = ? AND lower(term) = lower(?)",
+            (user_id, term),
+        ).fetchone()
+        count = conn.execute(
+            "SELECT COUNT(*) AS n FROM wants WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
+        if dup or count >= 10:
+            return None
+        cur = conn.execute(
+            "INSERT INTO wants (user_id, user_name, term) VALUES (?, ?, ?)",
+            (user_id, user_name, term),
+        )
+        return cur.lastrowid
+
+
+def user_wants(user_id: int):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM wants WHERE user_id = ? ORDER BY id", (user_id,)
+        ).fetchall()
+
+
+def remove_want(want_id: int, user_id: int) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM wants WHERE id = ? AND user_id = ?", (want_id, user_id)
+        )
+        return cur.rowcount > 0
+
+
+def all_wants():
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM wants").fetchall()
+
+
+# ---------- strikes ----------
+
+def add_strike(user_id, user_name, reason, by_admin, by_name) -> int:
+    """Records a strike and returns the user's new total."""
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO strikes (user_id, user_name, reason, by_admin, by_name) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, user_name, reason, by_admin, by_name),
+        )
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM strikes WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
+
+
+def strikes_count(user_id: int) -> int:
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM strikes WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
+
+
+def remove_last_strike(user_id: int) -> int | None:
+    """Deletes the newest strike; returns the new total, or None if there were none."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM strikes WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM strikes WHERE id = ?", (row["id"],))
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM strikes WHERE user_id = ?", (user_id,)
+        ).fetchone()["n"]
 
 
 # ---------- reports ----------

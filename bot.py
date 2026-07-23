@@ -12,14 +12,19 @@ from telegram.constants import ParseMode
 from telegram.error import Conflict
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from datetime import time as dtime
+
 import admin
 import config
 import db
+import digest
 import events
 import giveaway
 import guides
+import rep
 import report
 import trading
+import wants
 from helpers import dm_or_redirect, is_group_admin
 
 logging.basicConfig(
@@ -37,6 +42,14 @@ HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 /listings — latest open listings
 /search &lt;text&gt; — search listings
 /paydetails — payment info for cards you've claimed
+Listings auto-close after 14 days — I'll DM you a renew button first.
+
+<b>Reputation &amp; wishlist</b>
+/rep — your deal reputation (reply to someone to see theirs)
+/want &lt;card&gt; — get a DM when a matching card is listed
+/wants — manage your wishlist
+After a sale closes, the buyer taps «🤝 I bought this» and the seller
+confirms — both earn rep.
 
 <b>Buying in the Claim Sales topic</b>
 Reply <b>claim</b> to an admin's post — first claim wins, I'll DM you payment info.
@@ -65,6 +78,10 @@ ADMIN_HELP = """
 /autolist on|off — auto-save posts in marketplace topics as listings
 /claimsonly on|off — claim sales topic: admins post, members only reply claim
 /postlimit on|off — one WTS/WTB/trade post per member per day
+/expiry &lt;days&gt;|off — auto-close stale listings (default 14 days)
+/strike — reply to a member: issue a strike (2 = mute, 3 = ban)
+/unstrike — reply to a member: remove their latest strike
+/digest on|off|now — weekly Sunday summary post
 /setpayment &lt;text&gt; — payment instructions sent to claimers
 /reopen &lt;id&gt; — release a claim / reopen a listing
 /setup — link the bot to this group (run in group)
@@ -128,7 +145,9 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(application: Application):
     events.reschedule_all(application)
-    logging.info("Reminders rescheduled for active events.")
+    application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
+    application.job_queue.run_daily(digest.digest_job, time=dtime(hour=10, tzinfo=config.TZ))
+    logging.info("Reminders, listing expiry and weekly digest scheduled.")
 
 
 def main():
@@ -161,6 +180,9 @@ def main():
     giveaway.register(application)
     guides.register(application)
     report.register(application)
+    rep.register(application)
+    wants.register(application)
+    digest.register(application)
     admin.register(application)
     # keep this last in group 0: it only fires when nothing above matched
     application.add_handler(

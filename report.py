@@ -16,17 +16,10 @@ from helpers import (
     get_admin_ids,
     group_cleanup_note,
     mention,
+    message_link,
 )
 
 REPORT_COOLDOWN_SECONDS = 10 * 60  # one report per member per 10 minutes
-
-
-def _message_link(group_id: int, message_id: int) -> str | None:
-    """Deep link to a supergroup message (t.me/c/<internal id>/<message id>)."""
-    gid = str(group_id)
-    if not gid.startswith("-100"):
-        return None
-    return f"https://t.me/c/{gid[4:]}/{message_id}"
 
 
 async def _notify_admins(context, group_id, text, evidence_id) -> int:
@@ -116,7 +109,7 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🙋 <b>Reporter:</b> {mention(user.id, display_name(user))}",
     ]
     if evidence_id and group_id:
-        link = _message_link(group_id, evidence_id)
+        link = message_link(group_id, evidence_id)
         if link:
             lines.append(f'🔗 <a href="{link}">Go to the reported post</a>')
     delivered = await _notify_admins(context, group_id, "\n".join(lines), evidence_id)

@@ -11,6 +11,8 @@ from telegram.ext import (
 )
 
 import db
+import rep
+import wants
 from helpers import (
     display_name,
     dm_or_redirect,
@@ -281,6 +283,10 @@ async def _post_listing(update: Update, context) -> int:
         f"When something's done, send /mylistings here to mark it closed."
     )
     context.user_data.clear()
+    try:
+        await wants.notify_matches(context, listings, msg.message_id)
+    except Exception:
+        pass  # alerts are best-effort; the listing is already posted
     return ConversationHandler.END
 
 
@@ -415,6 +421,10 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         reply_markup=keyboard,
     )
     db.set_listing_message(listing_id, reply.message_id)
+    try:
+        await wants.notify_matches(context, [db.get_listing(listing_id)], msg.message_id)
+    except Exception:
+        pass
 
 
 async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
@@ -550,6 +560,54 @@ async def mylistings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await group_cleanup_note(update, context, note)
 
 
+def _closed_markup(listing):
+    """'I bought this' rep button — only where a buyer is still unknown."""
+    if is_anon_listing(listing) or listing["claimed_by"]:
+        return None
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🤝 I bought this", callback_data=f"dealbuy:{listing['id']}")
+    ]])
+
+
+async def _edit_group_post_done(context, listing, expired: bool = False):
+    """Re-renders the group post after a listing closes (or expires)."""
+    group_id = db.get_group_id()
+    if not (group_id and listing["message_id"]):
+        return
+    tag = "⌛ <b>EXPIRED</b>" if expired else "✅ <b>CLOSED</b>"
+    markup = None if expired else _closed_markup(listing)
+    siblings = db.listings_by_group_message(listing["message_id"])
+    try:
+        if listing["source"] == "member":
+            # our reply under the member's own post
+            done = "⌛ <b>EXPIRED</b>" if expired else "✅ <b>SOLD / CLOSED</b>"
+            await context.bot.edit_message_text(
+                f"{done} — listing #{listing['id']} ({esc(listing['card'])})",
+                chat_id=group_id, message_id=listing["message_id"],
+                parse_mode=ParseMode.HTML, reply_markup=markup,
+            )
+        elif len(siblings) > 1:
+            # multi-card post: re-render with this card struck through
+            await context.bot.edit_message_text(
+                bundle_text(siblings), chat_id=group_id,
+                message_id=listing["message_id"], parse_mode=ParseMode.HTML,
+            )
+        elif listing["photo_file_id"]:
+            await context.bot.edit_message_caption(
+                chat_id=group_id, message_id=listing["message_id"],
+                caption=f"{tag}\n" + listing_text(listing),
+                parse_mode=ParseMode.HTML, reply_markup=markup,
+            )
+        else:
+            await context.bot.edit_message_text(
+                f"{tag}\n" + listing_text(listing),
+                chat_id=group_id, message_id=listing["message_id"],
+                parse_mode=ParseMode.HTML, reply_markup=markup,
+            )
+    except Exception:
+        pass  # group post may be too old to edit; the DB is still correct
+
+
 async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     listing_id = int(query.data.split(":")[1])
@@ -572,43 +630,10 @@ async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db.close_listing(listing_id)
     await query.answer("Closed!")
 
-    # Update the group post so buyers know it's gone.
-    group_id = db.get_group_id()
-    if group_id and listing["message_id"]:
-        siblings = db.listings_by_group_message(listing["message_id"])
-        try:
-            if listing["source"] == "member":
-                # our reply under the member's own post
-                await context.bot.edit_message_text(
-                    f"✅ <b>SOLD / CLOSED</b> — listing #{listing_id} ({esc(listing['card'])})",
-                    chat_id=group_id,
-                    message_id=listing["message_id"],
-                    parse_mode=ParseMode.HTML,
-                )
-            elif len(siblings) > 1:
-                # multi-card post: re-render with this card struck through
-                await context.bot.edit_message_text(
-                    bundle_text(siblings),
-                    chat_id=group_id,
-                    message_id=listing["message_id"],
-                    parse_mode=ParseMode.HTML,
-                )
-            elif listing["photo_file_id"]:
-                await context.bot.edit_message_caption(
-                    chat_id=group_id,
-                    message_id=listing["message_id"],
-                    caption="✅ <b>CLOSED</b>\n" + listing_text(listing),
-                    parse_mode=ParseMode.HTML,
-                )
-            else:
-                await context.bot.edit_message_text(
-                    "✅ <b>CLOSED</b>\n" + listing_text(listing),
-                    chat_id=group_id,
-                    message_id=listing["message_id"],
-                    parse_mode=ParseMode.HTML,
-                )
-        except Exception:
-            pass  # group post may be too old to edit; the DB is still correct
+    # reputation: a claimed listing closed by its seller = a confirmed deal
+    rep.record_claimed_deal(listing)
+
+    await _edit_group_post_done(context, listing)
 
     # If the button was clicked somewhere else (e.g. /mylistings in DM), update that too.
     if query.message and (
@@ -618,6 +643,77 @@ async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"Listing #{listing_id} closed ✅")
         except Exception:
             pass
+
+
+# ---------- listing auto-expiry ----------
+
+def _expiry_days() -> int | None:
+    val = db.get_setting("expiry_days", "14")
+    if val == "off":
+        return None
+    try:
+        return max(2, int(val))
+    except ValueError:
+        return 14
+
+
+async def expiry_job(context: ContextTypes.DEFAULT_TYPE):
+    """Runs every few hours: warn sellers a day ahead, then close stale listings."""
+    days = _expiry_days()
+    if days is None:
+        return
+    for listing in db.listings_needing_expiry_warning(days):
+        db.mark_expire_warned(listing["id"])
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔄 Keep it open", callback_data=f"renew:{listing['id']}"),
+            InlineKeyboardButton("✅ Mark sold", callback_data=f"close:{listing['id']}"),
+        ]])
+        try:
+            await context.bot.send_message(
+                listing["user_id"],
+                f"⌛ Your listing #{listing['id']} ({esc(listing['card'])}) has been "
+                f"open {days - 1} days and auto-closes in about a day.\n"
+                f"Still available?",
+                parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            )
+        except Exception:
+            pass  # seller unreachable; the listing will simply expire
+    for listing in db.listings_to_expire(days):
+        db.close_listing(listing["id"])
+        await _edit_group_post_done(context, listing, expired=True)
+        try:
+            await context.bot.send_message(
+                listing["user_id"],
+                f"⌛ Listing #{listing['id']} ({esc(listing['card'])}) expired after "
+                f"{days} days and was closed. Still selling? Just post it again "
+                f"with /sell.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
+
+async def renew_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    listing_id = int(query.data.split(":")[1])
+    listing = db.get_listing(listing_id)
+    if listing is None or listing["user_id"] != query.from_user.id:
+        await query.answer("That's not your listing.", show_alert=True)
+        return
+    if listing["status"] != "open":
+        await query.answer("This listing is already closed.")
+        return
+    db.renew_listing(listing_id)
+    days = _expiry_days() or 14
+    await query.answer("Renewed!")
+    try:
+        await query.edit_message_text(
+            f"🔄 Listing #{listing_id} ({esc(listing['card'])}) renewed for another "
+            f"{days} days ✅",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
 
 
 def register(application):
@@ -653,6 +749,7 @@ def register(application):
     application.add_handler(CommandHandler("mylistings", mylistings_cmd))
     application.add_handler(CommandHandler("paydetails", paydetails_cmd))
     application.add_handler(CallbackQueryHandler(close_callback, pattern=r"^close:\d+$"))
+    application.add_handler(CallbackQueryHandler(renew_callback, pattern=r"^renew:\d+$"))
     # group=2: runs alongside command handlers and the anti-link filter (group=1)
     application.add_handler(
         MessageHandler(
