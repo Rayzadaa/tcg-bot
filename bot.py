@@ -21,6 +21,7 @@ import digest
 import events
 import giveaway
 import guides
+import offers
 import rep
 import report
 import shop
@@ -44,6 +45,10 @@ HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 /search &lt;text&gt; — search listings
 /paydetails — payment info for cards you've claimed
 Listings auto-close after 14 days — I'll DM you a renew button first.
+
+<b>Offers</b>
+Reply /offer 60 to any listing to negotiate — the amount stays private.
+The seller can accept, decline or counter; you'll get the response here.
 
 <b>Reputation &amp; wishlist</b>
 /rep — your deal reputation (reply to someone to see theirs)
@@ -194,6 +199,7 @@ def main():
     rep.register(application)
     wants.register(application)
     digest.register(application)
+    offers.register(application)
     shop.register(application)  # after trading so /sell photo steps keep priority
     admin.register(application)
     # keep this last in group 0: it only fires when nothing above matched

@@ -52,6 +52,8 @@ _PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
 
 
 def listing_price(listing) -> float | None:
+    if "agreed_price" in listing.keys() and listing["agreed_price"] is not None:
+        return float(listing["agreed_price"])  # negotiated via an accepted offer
     for field in (listing["price_or_want"], listing["card"], listing["details"]):
         m = _PRICE_RE.search(field or "")
         if m:

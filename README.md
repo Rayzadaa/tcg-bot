@@ -42,6 +42,7 @@ events with RSVP + reminders, and group admin tools.
 | `/cart`, `/invoice`, `/address`, `/history`, `/cancelpay` | anyone | DM | claim-sales checkout: cart with totals, delivery choice, PDF invoice + PayNow QR, payment-screenshot approval, past invoices |
 | `/orders`, `/ship <id> <tracking> [carrier]` | admins | anywhere | invoice overview; mark shipped (buyer gets a tracking DM) |
 | `/setpaynow`, `/setdelivery`, `/setshop` | admins | anywhere | PayNow QR target (UEN/mobile), delivery options & fees, invoice shop name |
+| `/offer <amount>` | anyone | reply to a listing (or `/offer <id> <amount>` in DM) | private offer to the seller (all admins for shop stock) with Accept/Counter/Decline buttons; accepted offers claim the item at the agreed price |
 | `/rep` | anyone | anywhere | reputation card (confirmed deals, listings, strikes); reply to a member to see theirs |
 | `/want <card>`, `/wants` | anyone | anywhere | wishlist: DM alert when a matching card is listed (max 10 terms) |
 | `/strike`, `/unstrike` | admins | reply in group | strike a member — 2 strikes = 7-day mute, 3 = ban, announced publicly |

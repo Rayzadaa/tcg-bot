@@ -411,6 +411,7 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     listing_id = db.add_listing(
         seller_id, seller_name, listing_kind, card, details, "", photo,
         source="member", source_message_id=msg.message_id,
+        shop=1 if kind == "claimsales" else 0,
     )
     keyboard = InlineKeyboardMarkup(
         [[InlineKeyboardButton("✅ Mark as sold / closed", callback_data=f"close:{listing_id}")]]

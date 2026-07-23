@@ -71,6 +71,18 @@ def init_db():
                 PRIMARY KEY (giveaway_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS offers (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                listing_id     INTEGER NOT NULL,
+                buyer_id       INTEGER NOT NULL,
+                buyer_name     TEXT NOT NULL,
+                amount         REAL NOT NULL,
+                counter_amount REAL,
+                status         TEXT NOT NULL DEFAULT 'pending',
+                    -- pending, countered, accepted, declined, expired, withdrawn
+                created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS addresses (
                 user_id INTEGER PRIMARY KEY,
                 text    TEXT NOT NULL
@@ -150,9 +162,18 @@ def init_db():
             ("claimed_by_name", "TEXT"),
             ("renewed_at", "TEXT"),  # listing expiry clock reset
             ("expire_warned", "INTEGER NOT NULL DEFAULT 0"),
+            ("agreed_price", "REAL"),  # negotiated via an accepted offer
         ):
             if col not in cols:
                 conn.execute(f"ALTER TABLE listings ADD COLUMN {col} {ddl}")
+        if "shop" not in cols:
+            # shop = admin claim-sales stock, paid via the invoice flow.
+            # Backfill: until now only claim-sales items could be claimed, and
+            # anonymous-admin listings (negative user_id) are always shop stock.
+            conn.execute("ALTER TABLE listings ADD COLUMN shop INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "UPDATE listings SET shop = 1 WHERE claimed_by IS NOT NULL OR user_id < 0"
+            )
         event_cols = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
         if "end_time" not in event_cols:
             conn.execute("ALTER TABLE events ADD COLUMN end_time TEXT")
@@ -183,13 +204,14 @@ def get_group_id() -> int | None:
 # ---------- listings ----------
 
 def add_listing(user_id, user_name, kind, card, details, price_or_want, photo_file_id,
-                source="bot", source_message_id=None) -> int:
+                source="bot", source_message_id=None, shop=0) -> int:
     with get_conn() as conn:
         cur = conn.execute(
             "INSERT INTO listings (user_id, user_name, kind, card, details, price_or_want, "
-            "photo_file_id, source, source_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "photo_file_id, source, source_message_id, shop) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (user_id, user_name, kind, card, details, price_or_want, photo_file_id, source,
-             source_message_id),
+             source_message_id, shop),
         )
         return cur.lastrowid
 
@@ -362,12 +384,78 @@ def get_address(user_id: int) -> str | None:
 
 
 def unpaid_claims(user_id: int):
-    """The member's cart: listings they claimed that aren't paid/closed yet."""
+    """The member's cart: SHOP listings they claimed that aren't paid yet.
+    (Member-to-member deals are settled directly, outside the invoice flow.)"""
     with get_conn() as conn:
         return conn.execute(
-            "SELECT * FROM listings WHERE status = 'claimed' AND claimed_by = ? ORDER BY id",
+            "SELECT * FROM listings WHERE status = 'claimed' AND claimed_by = ? "
+            "AND (shop = 1 OR user_id < 0) ORDER BY id",
             (user_id,),
         ).fetchall()
+
+
+def set_agreed_price(listing_id: int, amount: float):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE listings SET agreed_price = ? WHERE id = ?", (amount, listing_id)
+        )
+
+
+# ---------- offers ----------
+
+def add_offer(listing_id, buyer_id, buyer_name, amount) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO offers (listing_id, buyer_id, buyer_name, amount) "
+            "VALUES (?, ?, ?, ?)",
+            (listing_id, buyer_id, buyer_name, amount),
+        )
+        return cur.lastrowid
+
+
+def get_offer(offer_id: int):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM offers WHERE id = ?", (offer_id,)).fetchone()
+
+
+def pending_offer(listing_id: int, buyer_id: int):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM offers WHERE listing_id = ? AND buyer_id = ? "
+            "AND status IN ('pending', 'countered')",
+            (listing_id, buyer_id),
+        ).fetchone()
+
+
+def set_offer_status(offer_id: int, status: str,
+                     only_from=("pending", "countered")) -> bool:
+    with get_conn() as conn:
+        marks = ", ".join("?" for _ in only_from)
+        cur = conn.execute(
+            f"UPDATE offers SET status = ? WHERE id = ? AND status IN ({marks})",
+            (status, offer_id, *only_from),
+        )
+        return cur.rowcount > 0
+
+
+def set_offer_counter(offer_id: int, amount: float) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE offers SET counter_amount = ?, status = 'countered' "
+            "WHERE id = ? AND status = 'pending'",
+            (amount, offer_id),
+        )
+        return cur.rowcount > 0
+
+
+def seconds_since_last_offer(buyer_id: int) -> float | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT (julianday('now') - julianday(MAX(created_at))) * 86400 AS elapsed "
+            "FROM offers WHERE buyer_id = ?",
+            (buyer_id,),
+        ).fetchone()
+    return row["elapsed"] if row and row["elapsed"] is not None else None
 
 
 def add_invoice(user_id, user_name, listing_ids, subtotal, delivery, delivery_fee,
