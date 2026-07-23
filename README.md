@@ -39,6 +39,9 @@ events with RSVP + reminders, and group admin tools.
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings (answered by DM from the group) |
 | `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
 | `/report [reason]` | anyone | reply to a post, or DM | scam/bait report DM'd to all admins with forwarded evidence; command is deleted so the reporter stays anonymous |
+| `/cart`, `/invoice`, `/address`, `/history`, `/cancelpay` | anyone | DM | claim-sales checkout: cart with totals, delivery choice, PDF invoice + PayNow QR, payment-screenshot approval, past invoices |
+| `/orders`, `/ship <id> <tracking> [carrier]` | admins | anywhere | invoice overview; mark shipped (buyer gets a tracking DM) |
+| `/setpaynow`, `/setdelivery`, `/setshop` | admins | anywhere | PayNow QR target (UEN/mobile), delivery options & fees, invoice shop name |
 | `/rep` | anyone | anywhere | reputation card (confirmed deals, listings, strikes); reply to a member to see theirs |
 | `/want <card>`, `/wants` | anyone | anywhere | wishlist: DM alert when a matching card is listed (max 10 terms) |
 | `/strike`, `/unstrike` | admins | reply in group | strike a member — 2 strikes = 7-day mute, 3 = ban, announced publicly |

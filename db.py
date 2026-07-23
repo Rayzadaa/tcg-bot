@@ -71,6 +71,27 @@ def init_db():
                 PRIMARY KEY (giveaway_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS addresses (
+                user_id INTEGER PRIMARY KEY,
+                text    TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS invoices (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id      INTEGER NOT NULL,
+                user_name    TEXT NOT NULL,
+                listing_ids  TEXT NOT NULL,             -- comma-separated listing ids
+                subtotal     REAL NOT NULL,
+                delivery     TEXT NOT NULL,
+                delivery_fee REAL NOT NULL,
+                total        REAL NOT NULL,
+                status       TEXT NOT NULL DEFAULT 'unpaid',  -- unpaid/submitted/paid/cancelled
+                tracking     TEXT,
+                carrier      TEXT,
+                reminded_at  TEXT,
+                created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS deals (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 listing_id  INTEGER NOT NULL,
@@ -319,6 +340,113 @@ def listings_since(days: int):
             "AND julianday('now') - julianday(created_at) <= ? ORDER BY id DESC",
             (days,),
         ).fetchall()
+
+
+# ---------- shop: addresses & invoices ----------
+
+def save_address(user_id: int, text: str):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO addresses (user_id, text) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET text = excluded.text",
+            (user_id, text),
+        )
+
+
+def get_address(user_id: int) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT text FROM addresses WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return row["text"] if row else None
+
+
+def unpaid_claims(user_id: int):
+    """The member's cart: listings they claimed that aren't paid/closed yet."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE status = 'claimed' AND claimed_by = ? ORDER BY id",
+            (user_id,),
+        ).fetchall()
+
+
+def add_invoice(user_id, user_name, listing_ids, subtotal, delivery, delivery_fee,
+                total) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO invoices (user_id, user_name, listing_ids, subtotal, delivery, "
+            "delivery_fee, total) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user_id, user_name, listing_ids, subtotal, delivery, delivery_fee, total),
+        )
+        return cur.lastrowid
+
+
+def get_invoice(invoice_id: int):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+
+
+def open_invoice(user_id: int):
+    """The member's current invoice awaiting payment or approval."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invoices WHERE user_id = ? AND status IN ('unpaid', 'submitted') "
+            "ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+
+
+def set_invoice_status(invoice_id: int, status: str, only_from=("unpaid", "submitted")) -> bool:
+    with get_conn() as conn:
+        marks = ", ".join("?" for _ in only_from)
+        cur = conn.execute(
+            f"UPDATE invoices SET status = ? WHERE id = ? AND status IN ({marks})",
+            (status, invoice_id, *only_from),
+        )
+        return cur.rowcount > 0
+
+
+def set_invoice_tracking(invoice_id: int, tracking: str, carrier: str):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE invoices SET tracking = ?, carrier = ? WHERE id = ?",
+            (tracking, carrier, invoice_id),
+        )
+
+
+def user_invoices(user_id: int, status: str = "paid", limit=10):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invoices WHERE user_id = ? AND status = ? ORDER BY id DESC LIMIT ?",
+            (user_id, status, limit),
+        ).fetchall()
+
+
+def recent_invoices(limit=10):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invoices WHERE status != 'cancelled' ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
+def invoices_needing_reminder():
+    """Unpaid invoices older than a day, not reminded in the last 2 days."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invoices WHERE status = 'unpaid' "
+            "AND julianday('now') - julianday(created_at) >= 1 "
+            "AND (reminded_at IS NULL OR julianday('now') - julianday(reminded_at) >= 2)"
+        ).fetchall()
+
+
+def touch_invoice_reminder(invoice_id: int):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE invoices SET reminded_at = datetime('now') WHERE id = ?", (invoice_id,)
+        )
 
 
 # ---------- deals (reputation) ----------

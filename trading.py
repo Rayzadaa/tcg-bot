@@ -449,9 +449,7 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
         )
         return
 
-    payment = db.get_setting("payment", "Contact the seller directly for payment details.")
     price = listing["price_or_want"] or "see the post"
-    proof_to = "any group admin" if is_anon_listing(listing) else "the seller"
     dm_ok = True
     try:
         await context.bot.send_message(
@@ -460,9 +458,11 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
             f"🃏 {esc(listing['card'])}\n"
             f"💵 Price: {esc(price)}\n"
             f"👤 Seller: {seller_html(listing)}\n\n"
-            f"💳 <b>Payment:</b> {esc(payment)}\n\n"
-            f"After paying, send your payment proof to {proof_to} — they'll mark the "
-            f"listing as sold. Send /paydetails anytime to see this again.",
+            f"🛒 It's in your cart now! In this chat:\n"
+            f"/cart — view your cart &amp; total\n"
+            f"/invoice — choose delivery, get your invoice &amp; pay\n"
+            f"/address — save your shipping details\n\n"
+            f"📸 After paying, send your payment screenshot here for approval.",
             parse_mode=ParseMode.HTML,
         )
     except Exception:

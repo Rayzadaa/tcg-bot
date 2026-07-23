@@ -1,0 +1,656 @@
+"""Claim-sales checkout: cart → address → PDF invoice → PayNow QR → screenshot
+approval → history → shipping.
+
+Members (all in DM):
+  /cart      — claimed-but-unpaid items with subtotal
+  /address   — save shipping details (used on invoices & shipping notices)
+  /invoice   — pick delivery, get a PDF invoice + PayNow QR, pay, send screenshot
+  /cancelpay — cancel the current invoice and pay later
+  /history   — past paid invoices
+
+Admins:
+  /setpaynow <UEN or 8-digit mobile> <display name> — payment QR target
+  /setdelivery Meetup:0 | Normal Mail:2 | Tracked Mailing:4 — delivery options
+  /setshop <name>   — the name printed on invoices
+  /orders           — recent invoices and their status
+  /ship <invoice id> <tracking> [carrier] — mark shipped, buyer gets a DM
+"""
+import io
+import re
+from datetime import datetime
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+
+import config
+import db
+import rep
+import trading
+from helpers import (
+    display_name,
+    dm_or_redirect,
+    esc,
+    get_admin_ids,
+    group_cleanup_note,
+    is_group_admin,
+    mention,
+)
+
+ADDRESS = 0  # conversation state
+
+DELIVERY_DEFAULT = "Meetup:0|Normal Mail:2|Tracked Mailing:4"
+
+_PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
+
+
+def listing_price(listing) -> float | None:
+    for field in (listing["price_or_want"], listing["card"], listing["details"]):
+        m = _PRICE_RE.search(field or "")
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def delivery_options() -> list[tuple[str, float]]:
+    raw = db.get_setting("delivery_options", DELIVERY_DEFAULT)
+    options = []
+    for part in raw.split("|"):
+        name, _, fee = part.strip().rpartition(":")
+        try:
+            options.append((name.strip(), float(fee)))
+        except ValueError:
+            continue
+    return options or [("Meetup", 0.0)]
+
+
+def invoice_no(invoice_id: int) -> str:
+    return f"RJ-{invoice_id:05d}"
+
+
+def _cart_lines(items):
+    lines, subtotal, priced = [], 0.0, 0
+    for l in items:
+        price = listing_price(l)
+        if price is None:
+            lines.append(f"• #{l['id']} {esc(l['card'])} — price TBC")
+        else:
+            lines.append(f"• #{l['id']} {esc(l['card'])} — ${price:.2f}")
+            subtotal += price
+            priced += 1
+    return lines, subtotal, priced
+
+
+# ---------- /cart ----------
+
+async def cart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    items = db.unpaid_claims(user.id)
+    if not items:
+        await dm_or_redirect(
+            update, context,
+            "🛒 Your cart is empty — claim something in the Claim Sales topic first!",
+        )
+        return
+    lines, subtotal, priced = _cart_lines(items)
+    await dm_or_redirect(
+        update, context,
+        f"🛒 <b>Cart — {esc(display_name(user))}</b>\n\n" + "\n".join(lines) +
+        f"\n\n<b>Subtotal:</b> ${subtotal:.2f} ({priced} item(s))\n\n"
+        f"🧾 /invoice — choose delivery &amp; get your invoice\n"
+        f"🏠 /address — save your shipping details\n"
+        f"📖 /history — past paid invoices",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+# ---------- /address (tiny conversation) ----------
+
+async def address_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.effective_chat.type != "private":
+        user = update.effective_user
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /address there.",
+        )
+        return ConversationHandler.END
+    current = db.get_address(update.effective_user.id)
+    intro = f"📮 Your saved address:\n{current}\n\nSend a new one to replace it, or /cancel.\n\n" \
+        if current else "📮 Please send your shipping details in this format:\n\n"
+    await update.message.reply_text(
+        intro +
+        "Name:\nAddress:\nUnit No.:\nPostal:\nContact:"
+    )
+    return ADDRESS
+
+
+async def address_got(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = update.message.text.strip()
+    if len(text) < 10 or "\n" not in text:
+        await update.message.reply_text(
+            "That looks incomplete 😅 Please send name + address across several "
+            "lines, or /cancel."
+        )
+        return ADDRESS
+    db.save_address(update.effective_user.id, text[:500])
+    await update.message.reply_text(
+        "✅ Address saved! It'll appear on your invoices and shipping updates."
+    )
+    return ConversationHandler.END
+
+
+async def address_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    await update.message.reply_text("Cancelled.")
+    return ConversationHandler.END
+
+
+# ---------- PayNow QR ----------
+
+def _crc16(payload: str) -> str:
+    crc = 0xFFFF
+    for byte in payload.encode():
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return f"{crc:04X}"
+
+
+def _tlv(tag: str, value: str) -> str:
+    return f"{tag}{len(value):02d}{value}"
+
+
+def paynow_payload(proxy: str, name: str, amount: float, reference: str) -> str:
+    """EMVCo/SGQR payload for a dynamic PayNow payment (UEN or +65 mobile)."""
+    if re.fullmatch(r"[89]\d{7}", proxy):
+        proxy_type, proxy_value = "0", f"+65{proxy}"
+    else:
+        proxy_type, proxy_value = "2", proxy
+    account = (
+        _tlv("00", "SG.PAYNOW") + _tlv("01", proxy_type)
+        + _tlv("02", proxy_value) + _tlv("03", "0")
+    )
+    payload = (
+        _tlv("00", "01") + _tlv("01", "12") + _tlv("26", account)
+        + _tlv("52", "0000") + _tlv("53", "702") + _tlv("54", f"{amount:.2f}")
+        + _tlv("58", "SG") + _tlv("59", name[:25]) + _tlv("60", "Singapore")
+        + _tlv("62", _tlv("01", reference[:25]))
+    )
+    payload += "6304"
+    return payload + _crc16(payload)
+
+
+def paynow_qr_png(payload: str) -> bytes:
+    import qrcode
+    img = qrcode.make(payload)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+# ---------- PDF invoice ----------
+
+def _latin(s: str) -> str:
+    return (s or "").encode("latin-1", "replace").decode("latin-1")
+
+
+def build_invoice_pdf(invoice, items, address_text: str | None, shop_name: str) -> bytes:
+    from fpdf import FPDF
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 20)
+    pdf.cell(0, 12, _latin(shop_name), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 11)
+    pdf.cell(0, 7, f"Invoice {invoice_no(invoice['id'])}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, f"Date: {invoice['created_at']} UTC", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, _latin(f"Bill to: {invoice['user_name']}"), new_x="LMARGIN", new_y="NEXT")
+    if address_text:
+        pdf.set_font("Helvetica", "", 9)
+        for line in address_text.splitlines()[:8]:
+            pdf.cell(0, 5, _latin(line), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(6)
+
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.cell(150, 8, "Item", border="B")
+    pdf.cell(40, 8, "Price", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 11)
+    for l in items:
+        price = listing_price(l)
+        pdf.cell(150, 8, _latin(f"#{l['id']} {l['card']}"))
+        pdf.cell(40, 8, f"${price:.2f}" if price is not None else "TBC",
+                 align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    pdf.cell(150, 8, "Subtotal")
+    pdf.cell(40, 8, f"${invoice['subtotal']:.2f}", align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(150, 8, _latin(f"Delivery: {invoice['delivery']}"))
+    pdf.cell(40, 8, f"+${invoice['delivery_fee']:.2f}", align="R",
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(150, 10, "Total", border="T")
+    pdf.cell(40, 10, f"${invoice['total']:.2f}", border="T", align="R",
+             new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(8)
+    pdf.set_font("Helvetica", "I", 10)
+    pdf.cell(0, 6, "Thank you for your purchase!", new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
+
+# ---------- /invoice ----------
+
+async def invoice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        user = update.effective_user
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /invoice there.",
+        )
+        return
+    user = update.effective_user
+    existing = db.open_invoice(user.id)
+    if existing and existing["status"] == "submitted":
+        await update.message.reply_text(
+            f"🧾 Invoice {invoice_no(existing['id'])} is awaiting admin approval of "
+            f"your payment — hang tight!"
+        )
+        return
+    items = db.unpaid_claims(user.id)
+    if not items:
+        await update.message.reply_text(
+            "🛒 Nothing to invoice — claim something in the Claim Sales topic first!"
+        )
+        return
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            f"{name} (+${fee:.2f})" if fee else f"{name} (free)",
+            callback_data=f"delv:{i}",
+        )]
+        for i, (name, fee) in enumerate(delivery_options())
+    ])
+    await update.message.reply_text("📮 Choose your delivery method:", reply_markup=keyboard)
+
+
+async def delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    options = delivery_options()
+    idx = int(query.data.split(":")[1])
+    if idx >= len(options):
+        await query.answer("That option changed — send /invoice again.", show_alert=True)
+        return
+    name, fee = options[idx]
+    items = db.unpaid_claims(user.id)
+    if not items:
+        await query.answer("Your cart is empty.", show_alert=True)
+        return
+    await query.answer(f"{name} selected")
+
+    existing = db.open_invoice(user.id)
+    if existing:  # replace any previous unpaid invoice with a fresh one
+        db.set_invoice_status(existing["id"], "cancelled", only_from=("unpaid",))
+
+    _, subtotal, _ = _cart_lines(items)
+    total = subtotal + fee
+    ids = ",".join(str(l["id"]) for l in items)
+    inv_id = db.add_invoice(user.id, display_name(user), ids, subtotal, name, fee, total)
+    invoice = db.get_invoice(inv_id)
+    ref = invoice_no(inv_id)
+
+    try:
+        await query.edit_message_text(
+            f"🧾 {name} selected — generating invoice {ref}…"
+        )
+    except Exception:
+        pass
+
+    shop_name = db.get_setting("shop_name", "RYUJIN TCG")
+    address = db.get_address(user.id)
+    try:
+        pdf = build_invoice_pdf(invoice, items, address, shop_name)
+        stamp = datetime.now(config.TZ).strftime("%d%m%Y")
+        await context.bot.send_document(
+            user.id, document=pdf,
+            filename=f"inv_{ref}_{stamp}.pdf",
+            caption=f"🧾 Invoice {ref}\n📦 Delivery: {name}\n💵 Total: ${total:.2f}",
+        )
+    except Exception:
+        pass  # the QR/text summary below still carries all the details
+
+    lines, _, _ = _cart_lines(items)
+    summary = (
+        "\n".join(lines) +
+        f"\n\n<b>Subtotal:</b> ${subtotal:.2f}\n"
+        f"<b>{esc(name)}:</b> +${fee:.2f}\n"
+        f"<b>Total: ${total:.2f}</b>"
+    )
+    proxy = db.get_setting("paynow_proxy")
+    paynow_name = db.get_setting("paynow_name", shop_name)
+    if proxy:
+        caption = (
+            f"💳 Scan to pay ${total:.2f}\n"
+            f"👤 Name: {paynow_name}\n"
+            f"📟 To: {proxy}\n"
+            f"Reference: {ref}\n\n"
+            f"📸 After paying, send your payment screenshot here.\n"
+            f"Type /cancelpay to cancel and pay later."
+        )
+        try:
+            png = paynow_qr_png(paynow_payload(proxy, paynow_name, total, ref))
+            await context.bot.send_photo(user.id, photo=png, caption=caption)
+        except Exception:
+            await context.bot.send_message(user.id, caption)
+        await context.bot.send_message(user.id, summary, parse_mode=ParseMode.HTML)
+    else:
+        payment = db.get_setting("payment", "Contact an admin for payment details.")
+        await context.bot.send_message(
+            user.id,
+            summary + f"\n\n💳 <b>Payment:</b> {esc(payment)}\n"
+            f"📸 After paying, send your payment screenshot here.\n"
+            f"Type /cancelpay to cancel and pay later.",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+async def cancelpay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
+    invoice = db.open_invoice(update.effective_user.id)
+    if invoice is None:
+        await update.message.reply_text("You have no open invoice.")
+        return
+    db.set_invoice_status(invoice["id"], "cancelled")
+    await update.message.reply_text(
+        f"🧾 Invoice {invoice_no(invoice['id'])} cancelled — your claims stay in "
+        f"/cart, send /invoice whenever you're ready."
+    )
+
+
+# ---------- payment screenshot → admin approval ----------
+
+async def payment_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
+    user = update.effective_user
+    invoice = db.open_invoice(user.id)
+    if invoice is None:
+        return  # a random photo, not a payment
+    db.set_invoice_status(invoice["id"], "submitted", only_from=("unpaid", "submitted"))
+    await update.message.reply_text("✅ Screenshot received and sent for approval!")
+
+    ref = invoice_no(invoice["id"])
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Approve", callback_data=f"payok:{invoice['id']}:yes"),
+        InlineKeyboardButton("❌ Reject", callback_data=f"payok:{invoice['id']}:no"),
+    ]])
+    admin_ids = set(await get_admin_ids(context))
+    owner = db.get_setting("owner_id")
+    if owner:
+        admin_ids.add(int(owner))
+    for admin_id in admin_ids:
+        try:
+            await context.bot.forward_message(
+                admin_id, update.effective_chat.id, update.message.message_id
+            )
+            await context.bot.send_message(
+                admin_id,
+                f"💰 Payment screenshot from {mention(user.id, display_name(user))} "
+                f"for invoice {ref} — ${invoice['total']:.2f} ({invoice['delivery']}).",
+                parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            )
+        except Exception:
+            continue
+
+
+async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, inv_id, answer = query.data.split(":")
+    if not await is_group_admin(context, query.from_user.id):
+        await query.answer("Admins only.", show_alert=True)
+        return
+    invoice = db.get_invoice(int(inv_id))
+    if invoice is None:
+        await query.answer("Invoice not found.", show_alert=True)
+        return
+    ref = invoice_no(invoice["id"])
+
+    if answer == "no":
+        if not db.set_invoice_status(invoice["id"], "unpaid", only_from=("submitted",)):
+            await query.answer("Already handled.")
+            return
+        await query.answer("Rejected.")
+        try:
+            await query.edit_message_text(f"❌ {ref} rejected — buyer notified.")
+        except Exception:
+            pass
+        try:
+            await context.bot.send_message(
+                invoice["user_id"],
+                f"⚠️ Your payment for invoice {ref} wasn't approved. Please check "
+                f"the amount/reference and send a new screenshot, or contact an admin.",
+            )
+        except Exception:
+            pass
+        return
+
+    if not db.set_invoice_status(invoice["id"], "paid"):
+        await query.answer("Already handled.")
+        return
+    await query.answer("Approved!")
+    # mark every listing on the invoice sold + record deals (builds rep)
+    count = 0
+    for lid in invoice["listing_ids"].split(","):
+        listing = db.get_listing(int(lid))
+        if listing is None or listing["status"] != "claimed":
+            continue
+        db.close_listing(listing["id"])
+        rep.record_claimed_deal(listing)
+        await trading._edit_group_post_done(context, listing)
+        count += 1
+    try:
+        await query.edit_message_text(f"✅ {ref} approved — {count} item(s) marked sold.")
+    except Exception:
+        pass
+    try:
+        await context.bot.send_message(
+            invoice["user_id"],
+            f"🎉 <b>Payment Approved!</b>\n\nInvoice {ref} is paid — {count} item(s) "
+            f"are yours. You can claim more anytime!\n📖 /history shows your past invoices.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass
+
+
+# ---------- /history, /orders, /ship ----------
+
+async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    rows = db.user_invoices(update.effective_user.id)
+    if not rows:
+        await dm_or_redirect(update, context, "📖 No paid invoices yet.")
+        return
+    lines = []
+    for inv in rows:
+        line = (f"🧾 <b>{invoice_no(inv['id'])}</b> — ${inv['total']:.2f} "
+                f"({inv['delivery']}, {inv['created_at'][:10]})")
+        if inv["tracking"]:
+            line += f"\n   📦 {esc(inv['tracking'])} ({esc(inv['carrier'] or 'courier')})"
+        lines.append(line)
+    await dm_or_redirect(
+        update, context,
+        "📖 <b>Your paid invoices</b>\n" + "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.effective_message.reply_text("Admins only.")
+        return
+    rows = db.recent_invoices()
+    if not rows:
+        await dm_or_redirect(update, context, "No invoices yet.")
+        return
+    marks = {"unpaid": "🕐", "submitted": "💰", "paid": "✅"}
+    lines = [
+        f"{marks.get(inv['status'], '•')} <b>{invoice_no(inv['id'])}</b> "
+        f"{esc(inv['user_name'])} — ${inv['total']:.2f} ({inv['status']}"
+        + (", shipped" if inv["tracking"] else "") + ")"
+        for inv in rows
+    ]
+    await dm_or_redirect(
+        update, context,
+        "📋 <b>Recent invoices</b>\n" + "\n".join(lines) +
+        "\n\n/ship &lt;invoice id&gt; &lt;tracking&gt; [carrier] to mark one shipped.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def ship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.effective_message.reply_text("Admins only.")
+        return
+    args = context.args or []
+    if len(args) < 2 or not args[0].lstrip("RJ-rj").isdigit():
+        await update.effective_message.reply_text(
+            "Usage: /ship 93 PP071349386SG Singpost\n(invoice id, tracking number, carrier)"
+        )
+        return
+    inv_id = int(args[0].lstrip("RJ-rj"))
+    invoice = db.get_invoice(inv_id)
+    if invoice is None or invoice["status"] != "paid":
+        await update.effective_message.reply_text(f"No paid invoice #{inv_id}.")
+        return
+    tracking = args[1]
+    carrier = " ".join(args[2:]) or "courier"
+    db.set_invoice_tracking(inv_id, tracking, carrier)
+    address = db.get_address(invoice["user_id"])
+    sent_to = f"\n📍 Sent to:\n{esc(address)}" if address else ""
+    try:
+        await context.bot.send_message(
+            invoice["user_id"],
+            f"📦 <b>Your parcel has shipped!</b>\n"
+            f"Tracking: {esc(tracking)}\n"
+            f"Carrier: {esc(carrier)}{sent_to}",
+            parse_mode=ParseMode.HTML,
+        )
+        note = "buyer notified ✅"
+    except Exception:
+        note = "buyer couldn't be reached by DM ⚠️"
+    await update.effective_message.reply_text(
+        f"📦 Invoice {invoice_no(inv_id)} marked shipped ({tracking}) — {note}"
+    )
+
+
+# ---------- admin config ----------
+
+async def setpaynow_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.effective_message.reply_text("Admins only.")
+        return
+    args = context.args or []
+    if not args:
+        proxy = db.get_setting("paynow_proxy", "(not set)")
+        await update.effective_message.reply_text(
+            f"PayNow target: {proxy}\n"
+            f"Usage: /setpaynow 53513698J Ryan Slab Vault  (UEN or 8-digit mobile, "
+            f"then the account name)"
+        )
+        return
+    proxy = args[0]
+    name = " ".join(args[1:]) or db.get_setting("shop_name", "TCG Shop")
+    db.set_setting("paynow_proxy", proxy)
+    db.set_setting("paynow_name", name)
+    await update.effective_message.reply_text(
+        f"✅ PayNow QR set: {proxy} ({name}). Invoices now include a scan-to-pay QR."
+    )
+
+
+async def setdelivery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.effective_message.reply_text("Admins only.")
+        return
+    raw = " ".join(context.args) if context.args else ""
+    if not raw:
+        opts = " | ".join(f"{n}:{f:g}" for n, f in delivery_options())
+        await update.effective_message.reply_text(
+            f"Delivery options: {opts}\n"
+            f"Usage: /setdelivery Meetup:0 | Normal Mail:2 | Tracked Mailing:4"
+        )
+        return
+    db.set_setting("delivery_options", raw)
+    opts = " · ".join(f"{n} (+${f:.2f})" for n, f in delivery_options())
+    await update.effective_message.reply_text(f"✅ Delivery options: {opts}")
+
+
+async def setshop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.effective_message.reply_text("Admins only.")
+        return
+    name = " ".join(context.args) if context.args else ""
+    if not name:
+        await update.effective_message.reply_text(
+            f"Shop name on invoices: {db.get_setting('shop_name', 'RYUJIN TCG')}\n"
+            f"Usage: /setshop Ryan Slab Vault"
+        )
+        return
+    db.set_setting("shop_name", name[:40])
+    await update.effective_message.reply_text(f"✅ Invoices will show: {name[:40]}")
+
+
+# ---------- payment reminder job ----------
+
+async def reminder_job(context: ContextTypes.DEFAULT_TYPE):
+    for invoice in db.invoices_needing_reminder():
+        db.touch_invoice_reminder(invoice["id"])
+        try:
+            await context.bot.send_message(
+                invoice["user_id"],
+                f"👋 Hi {esc(invoice['user_name'])}!\n\n"
+                f"Just a friendly reminder that invoice "
+                f"{invoice_no(invoice['id'])} (${invoice['total']:.2f}) is still "
+                f"pending payment.\n\nUse /invoice in this chat to see the payment "
+                f"details, or /cancelpay to cancel.\n\nThank you! 😊",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            continue
+
+
+def register(application):
+    address_conv = ConversationHandler(
+        entry_points=[CommandHandler("address", address_cmd)],
+        states={
+            ADDRESS: [MessageHandler(filters.TEXT & ~filters.COMMAND, address_got)],
+        },
+        fallbacks=[
+            CommandHandler("cancel", address_cancel),
+            MessageHandler(filters.COMMAND, address_cancel),
+        ],
+        conversation_timeout=15 * 60,
+    )
+    application.add_handler(address_conv)
+    application.add_handler(CommandHandler("cart", cart_cmd))
+    application.add_handler(CommandHandler("invoice", invoice_cmd))
+    application.add_handler(CommandHandler("cancelpay", cancelpay_cmd))
+    application.add_handler(CommandHandler("history", history_cmd))
+    application.add_handler(CommandHandler("orders", orders_cmd))
+    application.add_handler(CommandHandler("ship", ship_cmd))
+    application.add_handler(CommandHandler("setpaynow", setpaynow_cmd))
+    application.add_handler(CommandHandler("setdelivery", setdelivery_cmd))
+    application.add_handler(CommandHandler("setshop", setshop_cmd))
+    application.add_handler(CallbackQueryHandler(delivery_callback, pattern=r"^delv:\d+$"))
+    application.add_handler(CallbackQueryHandler(pay_callback, pattern=r"^payok:\d+:(yes|no)$"))
+    # after the conversations in group 0, so /sell photo steps keep priority
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & (filters.PHOTO | filters.Document.IMAGE),
+            payment_screenshot,
+        )
+    )

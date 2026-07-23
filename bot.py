@@ -23,6 +23,7 @@ import giveaway
 import guides
 import rep
 import report
+import shop
 import trading
 import wants
 from helpers import dm_or_redirect, is_group_admin
@@ -52,7 +53,11 @@ After a sale closes, the buyer taps «🤝 I bought this» and the seller
 confirms — both earn rep.
 
 <b>Buying in the Claim Sales topic</b>
-Reply <b>claim</b> to an admin's post — first claim wins, I'll DM you payment info.
+Reply <b>claim</b> to an admin's post — first claim wins! Then in this chat:
+/cart — your claimed items &amp; total
+/invoice — choose delivery, get a PDF invoice + PayNow QR
+/address — save your shipping details
+/history — past paid invoices &amp; tracking numbers
 
 <b>Events &amp; giveaways</b>
 /events — upcoming events (tap RSVP on the group post)
@@ -82,7 +87,12 @@ ADMIN_HELP = """
 /strike — reply to a member: issue a strike (2 = mute, 3 = ban)
 /unstrike — reply to a member: remove their latest strike
 /digest on|off|now — weekly Sunday summary post
-/setpayment &lt;text&gt; — payment instructions sent to claimers
+/orders — recent invoices &amp; payment status
+/ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM
+/setpaynow &lt;UEN|mobile&gt; &lt;name&gt; — PayNow QR on invoices
+/setdelivery Meetup:0 | Mail:2 — delivery options &amp; fees
+/setshop &lt;name&gt; — shop name printed on invoices
+/setpayment &lt;text&gt; — fallback payment instructions
 /reopen &lt;id&gt; — release a claim / reopen a listing
 /setup — link the bot to this group (run in group)
 /settopic — send inside a topic to route posts there
@@ -146,8 +156,9 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 async def post_init(application: Application):
     events.reschedule_all(application)
     application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
+    application.job_queue.run_repeating(shop.reminder_job, interval=12 * 3600, first=900)
     application.job_queue.run_daily(digest.digest_job, time=dtime(hour=10, tzinfo=config.TZ))
-    logging.info("Reminders, listing expiry and weekly digest scheduled.")
+    logging.info("Reminders, listing expiry, payment reminders and digest scheduled.")
 
 
 def main():
@@ -183,6 +194,7 @@ def main():
     rep.register(application)
     wants.register(application)
     digest.register(application)
+    shop.register(application)  # after trading so /sell photo steps keep priority
     admin.register(application)
     # keep this last in group 0: it only fires when nothing above matched
     application.add_handler(
