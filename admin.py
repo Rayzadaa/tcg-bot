@@ -307,6 +307,12 @@ async def postlimit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   default="on")
 
 
+async def requiretemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _toggle(update, context, "claimtemplate",
+                  "Require the Card/Price template for claim-sales posts",
+                  default="on")
+
+
 async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
         await update.message.reply_text("Admins only.")
@@ -402,6 +408,7 @@ def register(application):
     application.add_handler(CommandHandler("autolist", autolist_cmd))
     application.add_handler(CommandHandler("claimsonly", claimsonly_cmd))
     application.add_handler(CommandHandler("postlimit", postlimit_cmd))
+    application.add_handler(CommandHandler("requiretemplate", requiretemplate_cmd))
     application.add_handler(CommandHandler("expiry", expiry_cmd))
     application.add_handler(CommandHandler("setpayment", setpayment_cmd))
     application.add_handler(CommandHandler("reopen", reopen_cmd))

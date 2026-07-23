@@ -454,6 +454,26 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
 
     parsed = parse_listing_fields(text) if text else None
+
+    # enforce the Card/Price template for claim-sales stock so nothing lists
+    # without a price (that price feeds the buyer's cart & invoice)
+    if kind == "claimsales" and db.get_setting("claimtemplate", "on") == "on":
+        if parsed is None or not parsed[2]:
+            need = ("a <b>Price</b> line (e.g. Price: S$110)" if parsed
+                    else "the Card / Price template")
+            warn = await msg.reply_text(
+                f"⚠️ Claim-sales posts need {need}, so I didn't list this one.\n"
+                f"Fix it and re-post — here's the format (or send /claimtemplate):\n\n"
+                f"<pre>{esc(CLAIM_TEMPLATE)}</pre>",
+                parse_mode=ParseMode.HTML,
+            )
+            try:
+                await msg.delete()  # keep the topic clean; admin re-posts corrected
+            except Exception:
+                pass  # needs delete permission
+            schedule_delete(context, warn, delay=180)
+            return
+
     if parsed:
         card, details, price_or_want = parsed
     else:

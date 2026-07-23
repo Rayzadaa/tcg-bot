@@ -100,6 +100,7 @@ ADMIN_HELP = """
 /setpayment &lt;text&gt; — fallback payment instructions
 /reopen &lt;id&gt; — release a claim / reopen a listing
 /claimtemplate — copy-paste template for posting a claim sale
+/requiretemplate on|off — enforce the claim-sales template (default on)
 /setup — link the bot to this group (run in group)
 /settopic — send inside a topic to route posts there
 /postguides — post &amp; pin a how-to guide in each assigned topic
