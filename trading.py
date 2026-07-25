@@ -101,6 +101,15 @@ _FIELD_LABELS = {
 _LABEL_LINE = re.compile(r"^[^\w]*([A-Za-z][A-Za-z ]*?)\s*[:\-]\s*(.*)$")
 
 
+def looks_like_address(text: str) -> bool:
+    """A post someone typed with their shipping details instead of DMing /address."""
+    low = text.lower()
+    if re.search(r"postal\s*(?:code)?\s*[:\-#]?\s*\d{4,}", low):
+        return True  # a postal-code line is a strong signal
+    hits = sum(lbl in low for lbl in ("address:", "unit no", "unit:", "postal", "contact:"))
+    return hits >= 2
+
+
 def parse_listing_fields(text: str):
     """Read a labelled template (Card:/Price:/Grade:/Details:).
     Returns (card, details, price_or_want) or None if it isn't templated."""
@@ -432,6 +441,20 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     photo = msg.photo[-1].file_id if msg.photo else None
     if not photo and len(text) < 15:
         return  # short chatter like "up" or "still available?"
+
+    # privacy guard: never republish someone's shipping details as a public listing
+    if text and looks_like_address(text):
+        warn = await msg.reply_text(
+            "🔒 That looks like personal shipping details, so I did <b>not</b> post it "
+            "publicly. To save your address privately, DM me and send /address.",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            await msg.delete()
+        except Exception:
+            pass  # needs delete permission
+        schedule_delete(context, warn, delay=120)
+        return
 
     # claim-sales listings are stored as kind 'sell'; the topic decides the behavior
     listing_kind = "sell" if kind == "claimsales" else kind
