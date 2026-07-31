@@ -101,6 +101,32 @@ _FIELD_LABELS = {
 _LABEL_LINE = re.compile(r"^[^\w]*([A-Za-z][A-Za-z ]*?)\s*[:\-]\s*(.*)$")
 
 
+def resolve_reply_listing(reply_message_id: int, text: str = ""):
+    """Which listing a reply refers to. Multi-card posts are ambiguous unless the
+    reply names one (e.g. 'claim #12'), so return (None, siblings) to ask."""
+    candidates = db.listings_by_message(reply_message_id)
+    if not candidates:
+        return None, None
+    if len(candidates) == 1:
+        return candidates[0], None
+    m = re.search(r"#(\d+)", text or "")
+    if m:
+        wanted = int(m.group(1))
+        for c in candidates:
+            if c["id"] == wanted:
+                return c, None
+    return None, candidates
+
+
+def bundle_choices(siblings) -> str:
+    open_ones = [s for s in siblings if s["status"] == "open"]
+    return "\n".join(
+        f"• <b>#{s['id']}</b> {esc(s['card'])}"
+        + (f" — {esc(s['price_or_want'])}" if s["price_or_want"] else "")
+        for s in (open_ones or siblings)
+    )
+
+
 def looks_like_address(text: str) -> bool:
     """A post someone typed with their shipping details instead of DMing /address."""
     low = text.lower()
@@ -424,7 +450,12 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     # claims-only mode: members may ONLY reply "claim" (or "offer <amount>",
     # which the offers handler picks up next) in the claim-sales topic
     if kind == "claimsales" and not user_is_admin and db.get_setting("claimsonly", "on") == "on":
-        if is_reply and OFFER_TEXT_RE.match(text):
+        # only a real offer on a real listing is exempt, otherwise "Offer 5"
+        # replies to anything would be a way around claims-only mode
+        if (
+            is_reply and OFFER_TEXT_RE.match(text)
+            and db.listings_by_message(msg.reply_to_message.message_id)
+        ):
             return  # handled by offers.text_offer_message (handler group 3)
         try:
             await msg.delete()
@@ -554,7 +585,16 @@ async def claimtemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
-    listing = db.find_listing_by_message(msg.reply_to_message.message_id)
+    listing, siblings = resolve_reply_listing(
+        msg.reply_to_message.message_id, msg.text or msg.caption or ""
+    )
+    if siblings:  # multi-card post — don't guess which card they meant
+        await msg.reply_text(
+            "🃏 That post has several cards — reply <b>claim #12</b> with the "
+            "number of the one you want:\n" + bundle_choices(siblings),
+            parse_mode=ParseMode.HTML,
+        )
+        return
     if listing is None or listing["kind"] != "sell":
         return  # not replying to a tracked listing
 

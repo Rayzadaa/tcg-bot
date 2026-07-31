@@ -432,6 +432,11 @@ async def adminonly_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if await is_group_admin(context, msg.from_user.id):
         return
+    # marketplace topics police themselves (claims-only / auto-listing); locking
+    # one must not scold buyers for a legitimate "claim" or "Offer 60" reply
+    import trading  # local import: trading imports helpers, not admin
+    if trading._topic_kind(msg.message_thread_id) is not None:
+        return
     try:
         await msg.delete()
     except Exception:

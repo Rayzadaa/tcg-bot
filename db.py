@@ -245,6 +245,16 @@ def seconds_since_last_post(user_id: int, kind: str) -> float | None:
     return row["elapsed"] if row and row["elapsed"] is not None else None
 
 
+def listings_by_message(message_id: int):
+    """Every listing attached to a group message — a bundle post has several."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE message_id = ? OR source_message_id = ? "
+            "ORDER BY id",
+            (message_id, message_id),
+        ).fetchall()
+
+
 def find_listing_by_message(message_id: int):
     with get_conn() as conn:
         return conn.execute(
@@ -324,12 +334,13 @@ _AGE = "julianday('now') - julianday(COALESCE(renewed_at, created_at))"
 
 
 def listings_needing_expiry_warning(days: int):
-    """Open member listings a day away from expiry that haven't been warned."""
+    """Open member listings inside the final day before expiry, not yet warned.
+    Bounded above so a long-stale listing isn't warned and expired in one run."""
     with get_conn() as conn:
         return conn.execute(
             f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 "
-            f"AND expire_warned = 0 AND {_AGE} >= ?",
-            (days - 1,),
+            f"AND expire_warned = 0 AND {_AGE} >= ? AND {_AGE} < ?",
+            (days - 1, days),
         ).fetchall()
 
 

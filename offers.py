@@ -35,7 +35,12 @@ from helpers import (
     schedule_delete,
     start_chat_markup,
 )
-from trading import edit_group_post_claimed, is_anon_listing
+from trading import (
+    bundle_choices,
+    edit_group_post_claimed,
+    is_anon_listing,
+    resolve_reply_listing,
+)
 
 COUNTER = 0  # conversation state for entering a counter amount
 
@@ -163,10 +168,16 @@ async def offer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if in_group:
         reply = msg.reply_to_message
-        listing = None
+        listing, siblings = None, None
         if reply is not None and reply.message_id != msg.message_thread_id:
-            listing = db.find_listing_by_message(reply.message_id)
+            listing, siblings = resolve_reply_listing(reply.message_id, msg.text or "")
         amount = _amount(args[0]) if args else None
+        if siblings and amount is not None:
+            await respond(
+                "🃏 That post has several cards — say which one, e.g. "
+                f"<b>Offer {args[0]} #12</b>:\n" + bundle_choices(siblings)
+            )
+            return
         if listing is None or amount is None:
             await respond(
                 "💰 To make an offer, <b>reply to the listing</b> with "
@@ -211,10 +222,19 @@ async def text_offer_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         or msg.reply_to_message.message_id == msg.message_thread_id
     ):
         return
-    m = OFFER_TEXT_RE.match((msg.text or "").strip())
+    text = (msg.text or "").strip()
+    m = OFFER_TEXT_RE.match(text)
     if not m:
         return
-    listing = db.find_listing_by_message(msg.reply_to_message.message_id)
+    listing, siblings = resolve_reply_listing(msg.reply_to_message.message_id, text)
+    if siblings:  # multi-card post — ask which card instead of guessing
+        hint = await msg.reply_text(
+            "🃏 That post has several cards — say which one, e.g. "
+            f"<b>Offer {m.group(1)} #12</b>:\n" + bundle_choices(siblings),
+            parse_mode=ParseMode.HTML,
+        )
+        schedule_delete(context, hint, delay=120)
+        return
     if listing is None:
         return
     amount = _amount(m.group(1))

@@ -269,6 +269,17 @@ async def invoice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🛒 Nothing to invoice — claim something in the Claim Sales topic first!"
         )
         return
+    # never invoice an unpriced item: it would bill $0 and still be marked sold
+    unpriced = [l for l in items if listing_price(l) is None]
+    if unpriced:
+        await update.message.reply_text(
+            "⚠️ These items have no price yet, so I can't total your invoice:\n"
+            + "\n".join(f"• #{l['id']} {esc(l['card'])}" for l in unpriced)
+            + "\n\nPlease ask an admin to set the price (or agree one with /offer), "
+              "then send /invoice again.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(
             f"{name} (+${fee:.2f})" if fee else f"{name} (free)",
@@ -291,6 +302,12 @@ async def delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items = db.unpaid_claims(user.id)
     if not items:
         await query.answer("Your cart is empty.", show_alert=True)
+        return
+    if any(listing_price(l) is None for l in items):
+        await query.answer(
+            "One of your items has no price yet — send /invoice again for details.",
+            show_alert=True,
+        )
         return
     await query.answer(f"{name} selected")
 
@@ -448,8 +465,16 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # mark every listing on the invoice sold + record deals (builds rep)
     count = 0
     for lid in invoice["listing_ids"].split(","):
+        if not lid.strip().isdigit():
+            continue
         listing = db.get_listing(int(lid))
-        if listing is None or listing["status"] != "claimed":
+        # only close what this buyer still holds — the item may have been
+        # reopened and re-claimed by someone else since the invoice was made
+        if (
+            listing is None
+            or listing["status"] != "claimed"
+            or listing["claimed_by"] != invoice["user_id"]
+        ):
             continue
         db.close_listing(listing["id"])
         rep.record_claimed_deal(listing)

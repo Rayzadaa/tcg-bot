@@ -9,8 +9,11 @@ from telegram.ext import ContextTypes
 
 import db
 
-# plain-text "Offer 90" / "offer $90.50" replies on listings
-OFFER_TEXT_RE = re.compile(r"^offers?\s+s?\$?\s*(\d+(?:\.\d{1,2})?)\s*$", re.I)
+# plain-text "Offer 90" / "offer $90.50" replies, optionally "Offer 90 #12"
+# to pick one card out of a multi-card post
+OFFER_TEXT_RE = re.compile(
+    r"^offers?\s+s?\$?\s*(\d+(?:\.\d{1,2})?)\s*(?:#\s*\d+)?\s*$", re.I
+)
 
 
 def start_chat_markup(context) -> InlineKeyboardMarkup:
