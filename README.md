@@ -60,6 +60,7 @@ events with RSVP + reminders, and group admin tools.
 | `/paydetails` | anyone | anywhere | payment info for cards you've claimed, by DM |
 | `/setpayment <text>` | admins | anywhere | payment instructions DM'd to claimers |
 | `/claimsonly on\|off` | admins | anywhere | sell topic: admins post, members only reply "claim" (default on) |
+| `/adminonly` | admins | inside a topic | lock/unlock that topic so only admins can post; members' messages are removed with a note pointing them to General |
 | `/postlimit on\|off` | admins | anywhere | one WTS/WTB/trade post per member per day, admins exempt (default on) |
 | `/reopen <id>` | admins | anywhere | release a claim / reopen a listing |
 | `/giveaway <prize>` | admins | anywhere | start a giveaway with a Join button |

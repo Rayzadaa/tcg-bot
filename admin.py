@@ -11,6 +11,7 @@ from telegram.ext import (
 
 import db
 from helpers import (
+    display_name,
     dm_or_redirect,
     esc,
     is_group_admin,
@@ -368,6 +369,84 @@ async def reopen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No claimed or closed listing #{listing_id} found.")
 
 
+# ---------- admin-only topics (read-only for members) ----------
+
+def _adminonly_topics() -> set[int]:
+    raw = db.get_setting("adminonly_topics", "")
+    return {int(x) for x in raw.split(",") if x.strip().lstrip("-").isdigit()}
+
+
+def _save_adminonly_topics(topics: set[int]):
+    db.set_setting("adminonly_topics", ",".join(str(t) for t in sorted(topics)))
+
+
+async def adminonly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Sent inside a topic, locks/unlocks it so only admins may post there."""
+    group_id = db.get_group_id()
+    chat = update.effective_chat
+    if group_id is None or chat.id != group_id:
+        await update.message.reply_text(
+            "Run /adminonly inside the group, in the topic you want to make admin-only."
+        )
+        return
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.message.reply_text("Only group admins can lock topics.")
+        return
+    thread_id = update.message.message_thread_id
+    if thread_id is None:
+        await update.message.reply_text(
+            "Send /adminonly inside the specific topic you want to lock (not General)."
+        )
+        return
+    topics = _adminonly_topics()
+    if thread_id in topics:
+        topics.discard(thread_id)
+        _save_adminonly_topics(topics)
+        await update.message.reply_text("🔓 This topic is open to everyone again.")
+    else:
+        topics.add(thread_id)
+        _save_adminonly_topics(topics)
+        await update.message.reply_text(
+            "🔒 This topic is now <b>admin-only</b>. Members' messages here will be "
+            "removed with a friendly note pointing them to General.",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+async def adminonly_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Removes non-admin posts in locked topics and tells them where to chat."""
+    group_id = db.get_group_id()
+    msg = update.effective_message
+    if (
+        group_id is None
+        or update.effective_chat.id != group_id
+        or msg is None
+        or msg.message_thread_id is None
+        or msg.message_thread_id not in _adminonly_topics()
+    ):
+        return
+    # anonymous admins post as the group itself — always allowed
+    if msg.sender_chat is not None and msg.sender_chat.id == group_id:
+        return
+    if msg.from_user is None or msg.from_user.is_bot:
+        return
+    if await is_group_admin(context, msg.from_user.id):
+        return
+    try:
+        await msg.delete()
+    except Exception:
+        pass  # needs delete permission
+    warn = await context.bot.send_message(
+        group_id,
+        f"🔒 {mention(msg.from_user.id, display_name(msg.from_user))} — this topic is "
+        f"admin-only (announcements &amp; commands). Please chat in the General topic "
+        f"instead 🙂",
+        parse_mode=ParseMode.HTML,
+        message_thread_id=msg.message_thread_id,
+    )
+    schedule_delete(context, warn)
+
+
 # ---------- anti invite-link spam ----------
 
 async def link_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -407,6 +486,7 @@ def register(application):
     application.add_handler(CommandHandler("antilink", antilink_cmd))
     application.add_handler(CommandHandler("autolist", autolist_cmd))
     application.add_handler(CommandHandler("claimsonly", claimsonly_cmd))
+    application.add_handler(CommandHandler("adminonly", adminonly_cmd))
     application.add_handler(CommandHandler("postlimit", postlimit_cmd))
     application.add_handler(CommandHandler("requiretemplate", requiretemplate_cmd))
     application.add_handler(CommandHandler("expiry", expiry_cmd))
@@ -420,4 +500,12 @@ def register(application):
     application.add_handler(
         MessageHandler(filters.ChatType.GROUPS & (filters.TEXT | filters.CAPTION), link_filter),
         group=1,
+    )
+    # group=4: locked-topic guard, its own group so the other filters don't shadow it
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND & ~filters.StatusUpdate.ALL,
+            adminonly_filter,
+        ),
+        group=4,
     )

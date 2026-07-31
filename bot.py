@@ -87,6 +87,7 @@ ADMIN_HELP = """
 /antilink on|off — auto-remove invite links
 /autolist on|off — auto-save posts in marketplace topics as listings
 /claimsonly on|off — claim sales topic: admins post, members only reply claim
+/adminonly — send inside a topic to lock it to admins (members' posts removed)
 /postlimit on|off — one WTS/WTB/trade post per member per day
 /expiry &lt;days&gt;|off — auto-close stale listings (default 14 days)
 /strike — reply to a member: issue a strike (2 = mute, 3 = ban)
