@@ -39,6 +39,8 @@ GUIDES = {
         "• Reply to the post or PM the seller to deal.\n"
         "• Or reply <b>Offer 60</b> to negotiate — the seller responds privately.\n"
         "• Deals are between buyer and seller — check condition before paying 🙂\n\n"
+        "<b>Price change or typo?</b>\n"
+        "• DM me /mylistings and tap «✏️ Edit» — the group post updates itself.\n\n"
         "<b>When it's sold</b>\n"
         "• Seller DMs me /mylistings and taps «✅ Mark as sold» per card.\n\n"
         "📜 Group /rules apply. Happy selling!"

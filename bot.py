@@ -40,7 +40,7 @@ HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 /sell — post cards for sale
 /trade — post cards for trade
 /buy — post cards you're looking to buy
-/mylistings — your open listings (close them here)
+/mylistings — your listings: ✏️ edit the price/details or mark them sold
 /listings — latest open listings
 /search &lt;text&gt; — search listings
 /paydetails — payment info for cards you've claimed

@@ -405,6 +405,20 @@ def unpaid_claims(user_id: int):
         ).fetchall()
 
 
+def update_listing_fields(listing_id: int, **fields):
+    """Updates whitelisted listing columns (member edits)."""
+    allowed = ("card", "details", "price_or_want")
+    sets = {k: v for k, v in fields.items() if k in allowed}
+    if not sets:
+        return
+    assignments = ", ".join(f"{k} = ?" for k in sets)
+    with get_conn() as conn:
+        conn.execute(
+            f"UPDATE listings SET {assignments} WHERE id = ?",
+            (*sets.values(), listing_id),
+        )
+
+
 def set_agreed_price(listing_id: int, amount: float):
     with get_conn() as conn:
         conn.execute(

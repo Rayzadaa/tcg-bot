@@ -35,7 +35,7 @@ events with RSVP + reminders, and group admin tools.
 |---|---|---|---|
 | `/help`, `/start` | anyone | anywhere | the guide, by DM; in the group the command is auto-deleted (admins see extra commands) |
 | `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, up to 10 cards in one post; in the group the command is auto-deleted with a DM hint |
-| `/mylistings` | anyone | anywhere | your open listings with close buttons, by DM |
+| `/mylistings`, `/editlisting <id>` | anyone | anywhere | your listings by DM: ✏️ edit card/details/price (group post re-renders) or mark sold; claimed items must be reopened first |
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings (answered by DM from the group) |
 | `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
 | `/report [reason]` | anyone | reply to a post, or DM | scam/bait report DM'd to all admins with forwarded evidence; command is deleted so the reporter stays anonymous |

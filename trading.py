@@ -30,6 +30,7 @@ from helpers import (
 )
 
 CARD, DETAILS, PRICE_OR_WANT, PHOTO = range(4)
+L_CHOOSE, L_VALUE = range(10, 12)  # member listing-edit conversation
 
 KIND_INFO = {
     "sell": ("🃏 <b>FOR SALE</b>", "Price", "Seller"),
@@ -712,10 +713,12 @@ async def mylistings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     in_group = update.effective_chat.type != "private"
     try:
         for r in rows:
-            keyboard = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("✅ Mark as sold / closed",
-                                       callback_data=f"close:{r['id']}")]]
-            )
+            buttons = [InlineKeyboardButton("✅ Mark as sold / closed",
+                                            callback_data=f"close:{r['id']}")]
+            if r["status"] == "open":
+                buttons.insert(0, InlineKeyboardButton(
+                    "✏️ Edit", callback_data=f"ledit:{r['id']}"))
+            keyboard = InlineKeyboardMarkup([buttons])
             # in DM this replies in place; from a group it goes to the user's DM
             await context.bot.send_message(
                 user.id, listing_line(r), parse_mode=ParseMode.HTML, reply_markup=keyboard
@@ -805,6 +808,203 @@ async def _edit_group_post_done(context, listing, expired: bool = False):
             )
     except Exception:
         pass  # group post may be too old to edit; the DB is still correct
+
+
+# ---------- member listing edits ----------
+
+L_FIELDS = {
+    "card": ("card", "Send the new card name:"),
+    "details": ("details", "Send the new details (set / condition / language):"),
+    "price": ("price_or_want", None),  # prompt depends on the listing kind
+}
+
+
+def listing_edit_keyboard(listing_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🃏 Card", callback_data=f"lfld:{listing_id}:card"),
+         InlineKeyboardButton("📝 Details", callback_data=f"lfld:{listing_id}:details")],
+        [InlineKeyboardButton("💵 Price", callback_data=f"lfld:{listing_id}:price"),
+         InlineKeyboardButton("✅ Done", callback_data=f"lfld:{listing_id}:done")],
+    ])
+
+
+def listing_edit_summary(listing) -> str:
+    _, label, _ = KIND_INFO[listing["kind"]]
+    return (
+        f"✏️ <b>Editing listing #{listing['id']}</b>\n"
+        f"🃏 {esc(listing['card'])}\n"
+        f"📝 {esc(listing['details'])}\n"
+        f"💵 {label}: {esc(listing['price_or_want']) or '—'}\n\n"
+        f"What do you want to change?"
+    )
+
+
+async def refresh_group_post(context, listing):
+    """Re-renders whatever the bot posted for this listing after an edit."""
+    group_id = db.get_group_id()
+    if not (group_id and listing["message_id"]):
+        return
+    siblings = db.listings_by_group_message(listing["message_id"])
+    try:
+        if listing["source"] == "member":
+            # the member's own post can't be edited by a bot; update our reply
+            _, label, _ = KIND_INFO[listing["kind"]]
+            price = f" — {label}: {esc(listing['price_or_want'])}" \
+                if listing["price_or_want"] else ""
+            await context.bot.edit_message_text(
+                f"📌 Listing #{listing['id']} (edited): <b>{esc(listing['card'])}</b>"
+                f"{price}\n{esc(listing['details'])}",
+                chat_id=group_id, message_id=listing["message_id"],
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    "✅ Mark as sold / closed", callback_data=f"close:{listing['id']}"
+                )]]),
+            )
+        elif len(siblings) > 1:
+            await context.bot.edit_message_text(
+                bundle_text(siblings), chat_id=group_id,
+                message_id=listing["message_id"], parse_mode=ParseMode.HTML,
+            )
+        elif listing["photo_file_id"]:
+            await context.bot.edit_message_caption(
+                chat_id=group_id, message_id=listing["message_id"],
+                caption=listing_text(listing), parse_mode=ParseMode.HTML,
+            )
+        else:
+            await context.bot.edit_message_text(
+                listing_text(listing), chat_id=group_id,
+                message_id=listing["message_id"], parse_mode=ParseMode.HTML,
+            )
+    except Exception:
+        pass  # post may be too old to edit; the DB is still correct
+
+
+async def _may_edit(context, listing, user_id) -> str | None:
+    """None if the user may edit, else the reason they can't."""
+    if listing is None:
+        return "Listing not found."
+    is_owner = listing["user_id"] == user_id
+    if not is_owner and not (
+        is_anon_listing(listing) and await is_group_admin(context, user_id)
+    ):
+        return "That's not your listing."
+    if listing["status"] == "closed":
+        return f"Listing #{listing['id']} is already closed."
+    if listing["status"] == "claimed":
+        return (
+            f"Listing #{listing['id']} is claimed and awaiting payment — editing it "
+            f"now would change what the buyer owes. Ask an admin to /reopen it first."
+        )
+    return None
+
+
+async def editlisting_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if update.effective_chat.type != "private":
+        user = update.effective_user
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /mylistings there to edit your listings.",
+        )
+        return ConversationHandler.END
+    args = context.args or []
+    if not args or not args[0].lstrip("#").isdigit():
+        await update.message.reply_text(
+            "Usage: /editlisting 12\nOr send /mylistings and tap ✏️ Edit."
+        )
+        return ConversationHandler.END
+    listing = db.get_listing(int(args[0].lstrip("#")))
+    reason = await _may_edit(context, listing, update.effective_user.id)
+    if reason:
+        await update.message.reply_text(reason)
+        return ConversationHandler.END
+    context.user_data.clear()
+    context.user_data["ledit_id"] = listing["id"]
+    await update.message.reply_text(
+        listing_edit_summary(listing), parse_mode=ParseMode.HTML,
+        reply_markup=listing_edit_keyboard(listing["id"]),
+    )
+    return L_CHOOSE
+
+
+async def listing_edit_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """✏️ Edit tapped under /mylistings."""
+    query = update.callback_query
+    listing = db.get_listing(int(query.data.split(":")[1]))
+    reason = await _may_edit(context, listing, query.from_user.id)
+    if reason:
+        await query.answer(reason, show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+    context.user_data.clear()
+    context.user_data["ledit_id"] = listing["id"]
+    try:
+        await query.edit_message_text(
+            listing_edit_summary(listing), parse_mode=ParseMode.HTML,
+            reply_markup=listing_edit_keyboard(listing["id"]),
+        )
+    except Exception:
+        pass
+    return L_CHOOSE
+
+
+async def listing_field_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    _, listing_id, field = query.data.split(":")
+    listing = db.get_listing(int(listing_id))
+    reason = await _may_edit(context, listing, query.from_user.id)
+    if reason:
+        await query.answer(reason, show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+    if field == "done":
+        context.user_data.clear()
+        try:
+            await query.edit_message_text(
+                f"Done ✅ Listing #{listing['id']} is up to date in the group."
+            )
+        except Exception:
+            pass
+        return ConversationHandler.END
+    context.user_data["ledit_id"] = listing["id"]
+    context.user_data["ledit_field"] = field
+    prompt = L_FIELDS[field][1]
+    if prompt is None:  # price prompt depends on sell / trade / buy
+        _, label, _ = KIND_INFO[listing["kind"]]
+        prompt = f"Send the new {label.lower()}:"
+    try:
+        await query.edit_message_text(prompt)
+    except Exception:
+        pass
+    return L_VALUE
+
+
+async def listing_edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    listing = db.get_listing(context.user_data.get("ledit_id", 0))
+    field = context.user_data.get("ledit_field")
+    reason = await _may_edit(context, listing, update.effective_user.id)
+    if reason or field not in L_FIELDS:
+        await update.message.reply_text(reason or "Send /mylistings to start again.")
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    column = L_FIELDS[field][0]
+    limit = 80 if column != "details" else 150
+    db.update_listing_fields(listing["id"], **{column: update.message.text.strip()[:limit]})
+    listing = db.get_listing(listing["id"])
+    await refresh_group_post(context, listing)
+    await update.message.reply_text(
+        "Updated ✅ — the group post now shows the new details.\n\n"
+        + listing_edit_summary(listing),
+        parse_mode=ParseMode.HTML, reply_markup=listing_edit_keyboard(listing["id"]),
+    )
+    return L_CHOOSE
+
+
+async def listing_edit_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await update.message.reply_text("Done — send /mylistings anytime.")
+    return ConversationHandler.END
 
 
 async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -942,7 +1142,27 @@ def register(application):
         ],
         conversation_timeout=15 * 60,
     )
+    edit_conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(listing_edit_start, pattern=r"^ledit:\d+$"),
+            CommandHandler("editlisting", editlisting_cmd),
+        ],
+        states={
+            L_CHOOSE: [CallbackQueryHandler(listing_field_callback, pattern=r"^lfld:\d+:")],
+            L_VALUE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, listing_edit_value),
+                CallbackQueryHandler(listing_field_callback, pattern=r"^lfld:\d+:"),
+            ],
+            ConversationHandler.TIMEOUT: [MessageHandler(filters.ALL, conv_timeout)],
+        },
+        fallbacks=[
+            CommandHandler("cancel", listing_edit_cancel),
+            MessageHandler(filters.COMMAND, listing_edit_cancel),
+        ],
+        conversation_timeout=15 * 60,
+    )
     application.add_handler(conv)
+    application.add_handler(edit_conv)
     application.add_handler(CommandHandler("listings", listings_cmd))
     application.add_handler(CommandHandler(["claimtemplate", "template"], claimtemplate_cmd))
     application.add_handler(CommandHandler("search", search_cmd))
