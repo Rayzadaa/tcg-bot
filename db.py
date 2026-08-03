@@ -71,6 +71,13 @@ def init_db():
                 PRIMARY KEY (giveaway_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS invite_links (
+                user_id    INTEGER PRIMARY KEY,      -- the member the link belongs to
+                user_name  TEXT NOT NULL,
+                link       TEXT NOT NULL UNIQUE,     -- bot-created, so map it back
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS invites (
                 invitee_id   INTEGER PRIMARY KEY,     -- one credit per person, ever
                 invitee_name TEXT NOT NULL,
@@ -394,6 +401,31 @@ def now_utc() -> str:
 
 def _season_clause(season_start) -> tuple[str, tuple]:
     return (" AND created_at >= ?", (season_start,)) if season_start else ("", ())
+
+
+def save_invite_link(user_id: int, user_name: str, link: str):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO invite_links (user_id, user_name, link) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET link = excluded.link, "
+            "user_name = excluded.user_name, created_at = datetime('now')",
+            (user_id, user_name, link),
+        )
+
+
+def get_invite_link(user_id: int):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invite_links WHERE user_id = ?", (user_id,)
+        ).fetchone()
+
+
+def invite_link_owner(link: str):
+    """Which member a bot-created invite link belongs to."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invite_links WHERE link = ?", (link,)
+        ).fetchone()
 
 
 def add_invite(invitee_id, invitee_name, inviter_id, inviter_name) -> bool:

@@ -70,6 +70,7 @@ Reply <b>claim</b> to an admin's post — first claim wins! Then in this chat:
 Giveaways: tap «🎉 Join» on the giveaway post.
 
 <b>Invite contest</b>
+/mylink — your personal invite link (joins through it score for you)
 /invites — how many members you've brought in &amp; your rank
 /leaderboard — top inviters (highest win prizes!)
 

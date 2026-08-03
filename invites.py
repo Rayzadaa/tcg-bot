@@ -5,10 +5,16 @@ through an invite link the bot can see (it must be a group admin for that).
 Each person can only ever be credited once, and if they leave the group the
 credit stops counting — so add-and-remove farming doesn't work.
 
-Members: /invites (your score & rank) · /leaderboard (top 10)
+Members ask the bot for a personal invite link with /mylink; because the bot
+creates those links, Telegram reports the bot as their creator, so each link is
+mapped back to its owner in the invite_links table.
+
+Members: /mylink (personal link) · /invites (score & rank) · /leaderboard
 Admins:  /invitewinner [n] (announce the top n in the group as prize winners)
          /resetinvites (start a fresh contest season)
 """
+import types
+
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -20,7 +26,15 @@ from telegram.ext import (
 )
 
 import db
-from helpers import display_name, dm_or_redirect, esc, is_group_admin, mention, topic_kwargs
+from helpers import (
+    display_name,
+    dm_or_redirect,
+    esc,
+    group_cleanup_note,
+    is_group_admin,
+    mention,
+    topic_kwargs,
+)
 
 MEDALS = ("🥇", "🥈", "🥉")
 
@@ -67,10 +81,19 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if was in GONE_STATUSES and now in JOINED_STATUSES:
         inviter = None
-        if cmu.invite_link is not None:          # joined through someone's link
-            inviter = cmu.invite_link.creator
+        if cmu.invite_link is not None:
+            # personal links are created BY THE BOT, so Telegram reports the bot
+            # as their creator — map the link back to the member who owns it
+            owner = db.invite_link_owner(cmu.invite_link.invite_link)
+            if owner is not None:
+                inviter = types.SimpleNamespace(
+                    id=owner["user_id"], full_name=owner["user_name"],
+                    first_name=owner["user_name"], is_bot=False,
+                )
+            else:
+                inviter = cmu.invite_link.creator   # a link a human made
         elif cmu.from_user is not None and cmu.from_user.id != member.id:
-            inviter = cmu.from_user              # added directly
+            inviter = cmu.from_user                 # added directly
         if _credit(member, inviter):
             try:
                 await context.bot.send_message(
@@ -84,6 +107,56 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass  # inviter never started the bot
     elif was in JOINED_STATUSES and now in GONE_STATUSES:
         db.set_invite_status(member.id, "left")
+
+
+# ---------- personal invite links ----------
+
+async def mylink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Gives the member their own invite link; joins through it score for them."""
+    user = update.effective_user
+    if update.effective_chat.type != "private":
+        # a personal link must never be posted publicly — anyone could reuse it
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /mylink there to get your personal invite link.",
+        )
+        return
+    group_id = db.get_group_id()
+    if group_id is None:
+        await update.message.reply_text("The bot isn't linked to a group yet.")
+        return
+
+    wants_new = bool(context.args) and context.args[0].lower() in ("new", "reset")
+    existing = db.get_invite_link(user.id)
+    if existing is not None and not wants_new:
+        link = existing["link"]
+    else:
+        try:
+            created = await context.bot.create_chat_invite_link(
+                group_id, name=f"inv{user.id}"[:32], creates_join_request=False,
+            )
+        except Exception:
+            await update.message.reply_text(
+                "⚠️ I couldn't create your link — an admin needs to give me the "
+                "<b>Invite users via link</b> permission in the group. Please let "
+                "them know and try again after that.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        link = created.invite_link
+        db.save_invite_link(user.id, display_name(user), link)
+
+    count = db.invite_count(user.id, season_start())
+    await update.message.reply_text(
+        f"🔗 <b>Your personal invite link</b>\n\n{esc(link)}\n\n"
+        f"Share it with friends — everyone who joins through it counts as "
+        f"<b>your</b> invite.\n"
+        f"👥 Score so far: <b>{count}</b> · see /invites and /leaderboard.\n\n"
+        f"<i>Keep it to yourself — send /mylink new if you ever want a fresh one.</i>",
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
 
 
 # ---------- member commands ----------
@@ -187,6 +260,7 @@ async def resetinvites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def register(application):
+    application.add_handler(CommandHandler(["mylink", "invitelink"], mylink_cmd))
     application.add_handler(CommandHandler("invites", invites_cmd))
     application.add_handler(CommandHandler(["leaderboard", "topinviters"], leaderboard_cmd))
     application.add_handler(CommandHandler("invitewinner", invitewinner_cmd))

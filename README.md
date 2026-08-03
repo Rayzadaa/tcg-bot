@@ -48,6 +48,7 @@ events with RSVP + reminders, and group admin tools.
 | `/strike`, `/unstrike` | admins | reply in group | strike a member — 2 strikes = 7-day mute, 3 = ban, announced publicly |
 | `/expiry <days>\|off` | admins | anywhere | listings auto-close after N days (default 14) with a renew reminder DM |
 | `/digest on\|off\|now` | admins | anywhere | weekly Sunday 10:00 digest of listings, events & giveaways |
+| `/mylink [new]` | anyone | DM | personal invite link (bot needs "Invite users via link"); joins through it are credited to that member |
 | `/invites`, `/leaderboard` | anyone | anywhere | invite contest: your score & rank, top 10 inviters (by DM) |
 | `/invitewinner [n] [prize]`, `/resetinvites` | admins | anywhere | announce the top inviters in the group; start a new contest season |
 | `/events` | anyone | anywhere | upcoming events with RSVP counts (answered by DM from the group) |
