@@ -21,6 +21,7 @@ import digest
 import events
 import giveaway
 import guides
+import invites
 import offers
 import rep
 import report
@@ -68,6 +69,10 @@ Reply <b>claim</b> to an admin's post — first claim wins! Then in this chat:
 /events — upcoming events (tap RSVP on the group post)
 Giveaways: tap «🎉 Join» on the giveaway post.
 
+<b>Invite contest</b>
+/invites — how many members you've brought in &amp; your rank
+/leaderboard — top inviters (highest win prizes!)
+
 <b>Group</b>
 /rules — the group rules
 /guide — how-to guides for WTS, WTB, trades &amp; claim sales
@@ -93,6 +98,8 @@ ADMIN_HELP = """
 /strike — reply to a member: issue a strike (2 = mute, 3 = ban)
 /unstrike — reply to a member: remove their latest strike
 /digest on|off|now — weekly Sunday summary post
+/invitewinner [n] [prize] — announce the top n inviters in the group
+/resetinvites — start a new invite-contest season
 /orders — recent invoices &amp; payment status
 /ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM
 /setpaynow &lt;UEN|mobile&gt; &lt;name&gt; — PayNow QR on invoices
@@ -202,6 +209,7 @@ def main():
     rep.register(application)
     wants.register(application)
     digest.register(application)
+    invites.register(application)
     offers.register(application)
     shop.register(application)  # after trading so /sell photo steps keep priority
     admin.register(application)

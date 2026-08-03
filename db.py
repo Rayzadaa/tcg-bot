@@ -71,6 +71,15 @@ def init_db():
                 PRIMARY KEY (giveaway_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS invites (
+                invitee_id   INTEGER PRIMARY KEY,     -- one credit per person, ever
+                invitee_name TEXT NOT NULL,
+                inviter_id   INTEGER NOT NULL,
+                inviter_name TEXT NOT NULL,
+                status       TEXT NOT NULL DEFAULT 'joined',  -- 'joined' or 'left'
+                created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS offers (
                 id             INTEGER PRIMARY KEY AUTOINCREMENT,
                 listing_id     INTEGER NOT NULL,
@@ -373,6 +382,67 @@ def listings_since(days: int):
             "AND julianday('now') - julianday(created_at) <= ? ORDER BY id DESC",
             (days,),
         ).fetchall()
+
+
+# ---------- invite tracking ----------
+
+def now_utc() -> str:
+    """Current time in the same format the tables' created_at defaults use."""
+    with get_conn() as conn:
+        return conn.execute("SELECT datetime('now') AS t").fetchone()["t"]
+
+
+def _season_clause(season_start) -> tuple[str, tuple]:
+    return (" AND created_at >= ?", (season_start,)) if season_start else ("", ())
+
+
+def add_invite(invitee_id, invitee_name, inviter_id, inviter_name) -> bool:
+    """Credits an inviter. False if this person was already credited to someone."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO invites (invitee_id, invitee_name, inviter_id, "
+            "inviter_name) VALUES (?, ?, ?, ?)",
+            (invitee_id, invitee_name, inviter_id, inviter_name),
+        )
+        return cur.rowcount > 0
+
+
+def set_invite_status(invitee_id: int, status: str):
+    """A member who leaves stops counting, so add-and-remove can't farm points."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE invites SET status = ? WHERE invitee_id = ?", (status, invitee_id)
+        )
+
+
+def invite_count(user_id: int, season_start=None) -> int:
+    where, params = _season_clause(season_start)
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM invites WHERE inviter_id = ? "
+            "AND status = 'joined'" + where,
+            (user_id, *params),
+        ).fetchone()["n"]
+
+
+def invite_leaderboard(limit=10, season_start=None):
+    where, params = _season_clause(season_start)
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT inviter_id, MAX(inviter_name) AS inviter_name, COUNT(*) AS n "
+            "FROM invites WHERE status = 'joined'" + where +
+            " GROUP BY inviter_id ORDER BY n DESC, MIN(created_at) ASC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+
+
+def invite_rank(user_id: int, season_start=None) -> int | None:
+    """1-based position on the leaderboard, or None if they have no invites."""
+    rows = invite_leaderboard(limit=1000, season_start=season_start)
+    for i, r in enumerate(rows, start=1):
+        if r["inviter_id"] == user_id:
+            return i
+    return None
 
 
 # ---------- shop: addresses & invoices ----------

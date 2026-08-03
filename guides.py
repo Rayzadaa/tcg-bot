@@ -105,6 +105,8 @@ GUIDES = {
         "🎁 <b>GIVEAWAYS — HOW IT WORKS</b>\n\n"
         "• Admins post giveaways here with a «🎉 Join giveaway» button.\n"
         "• Tap it to enter — one entry per person, no strings attached.\n"
+        "• 🤝 <b>Invite contest:</b> bring friends into the group — the top "
+        "inviters win prizes! Check /invites and /leaderboard.\n"
         "• The winner is picked at random by the bot and announced right here "
         "with a tag, so keep notifications on!\n\n"
         "Good luck, trainers! 🍀"
@@ -154,9 +156,13 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Only group admins can post the guides.")
         return
 
+    args = [a.lower() for a in (context.args or [])]
+    fresh = "new" in args
+    args = [a for a in args if a != "new"]
+
     keys = list(GUIDES)
-    if context.args:
-        key = context.args[0].lower()
+    if args:
+        key = args[0]
         if key not in GUIDES:
             await update.message.reply_text(
                 "Unknown guide. Options: " + ", ".join(GUIDES)
@@ -164,16 +170,34 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         keys = [key]
 
-    posted, skipped = [], []
+    posted, updated, skipped = [], [], []
     for key in keys:
         kwargs = topic_kwargs(key)
         if not kwargs:
             skipped.append(key)
             continue
         text = GUIDES[key].replace("{bot}", f"@{context.bot.username}")
+
+        # edit the guide already pinned in that topic instead of posting again
+        existing = db.get_setting(f"guide_msg_{key}")
+        if existing and not fresh:
+            try:
+                await context.bot.edit_message_text(
+                    text, chat_id=group_id, message_id=int(existing),
+                    parse_mode=ParseMode.HTML,
+                )
+                updated.append(key)
+                continue
+            except Exception as exc:
+                if "not modified" in str(exc).lower():
+                    updated.append(key)  # already current, nothing to do
+                    continue
+                # deleted or too old to edit — fall through and post a new one
+
         msg = await context.bot.send_message(
             group_id, text, parse_mode=ParseMode.HTML, **kwargs
         )
+        db.set_setting(f"guide_msg_{key}", msg.message_id)
         try:
             await context.bot.pin_chat_message(
                 group_id, msg.message_id, disable_notification=True
@@ -183,6 +207,8 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         posted.append(key)
 
     lines = []
+    if updated:
+        lines.append("♻️ Guide updated in place (no new post): " + ", ".join(updated))
     if posted:
         lines.append("✅ Guide posted & pinned in: " + ", ".join(posted))
     if skipped:
@@ -190,6 +216,7 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "⏭️ Skipped (no topic assigned yet — use /settopic first): "
             + ", ".join(skipped)
         )
+    lines.append("\nTip: /postguides sell new forces a brand-new post.")
     await update.message.reply_text("\n".join(lines))
 
 
