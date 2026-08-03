@@ -234,9 +234,68 @@ async def invitewinner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text += f"\n\n🎁 Prize: {esc(prize)}"
     text += "\n\nCongratulations — an admin will be in touch! 🙌"
     await context.bot.send_message(
-        group_id, text, parse_mode=ParseMode.HTML, **topic_kwargs("giveaway")
+        group_id, text, parse_mode=ParseMode.HTML, **topic_kwargs("invites")
     )
     await update.effective_message.reply_text("Winners announced in the group ✅")
+
+
+def leaderboard_post_text() -> str:
+    rows = db.invite_leaderboard(10, season_start())
+    if not rows:
+        body = "No invites yet — be the first! DM me /mylink to get your link."
+    else:
+        body = "\n".join(
+            f"{MEDALS[i] if i < len(MEDALS) else f'{i + 1}.'} "
+            f"{esc(r['inviter_name'])} — <b>{r['n']}</b>"
+            for i, r in enumerate(rows)
+        )
+    return (
+        "🏆 <b>INVITE LEADERBOARD</b>\n\n" + body +
+        "\n\n🔗 DM me <b>/mylink</b> for your personal invite link.\n"
+        "📊 /invites shows your own score.\n"
+        "<i>Updated whenever an admin refreshes it.</i>"
+    )
+
+
+async def postleaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Posts the leaderboard in the invites topic, then edits it in place."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await update.effective_message.reply_text("Admins only.")
+        return
+    group_id = db.get_group_id()
+    if group_id is None:
+        await update.effective_message.reply_text("The bot isn't linked to a group yet.")
+        return
+    text = leaderboard_post_text()
+    existing = db.get_setting("leaderboard_msg")
+    if existing:
+        try:
+            await context.bot.edit_message_text(
+                text, chat_id=group_id, message_id=int(existing),
+                parse_mode=ParseMode.HTML,
+            )
+            await update.effective_message.reply_text(
+                "🏆 Leaderboard refreshed in place ✅"
+            )
+            return
+        except Exception as exc:
+            if "not modified" in str(exc).lower():
+                await update.effective_message.reply_text("🏆 Leaderboard already current ✅")
+                return
+            # deleted or too old — post a fresh one below
+
+    msg = await context.bot.send_message(
+        group_id, text, parse_mode=ParseMode.HTML, **topic_kwargs("invites")
+    )
+    db.set_setting("leaderboard_msg", msg.message_id)
+    try:
+        await context.bot.pin_chat_message(group_id, msg.message_id, disable_notification=True)
+    except Exception:
+        pass  # pinning needs admin rights
+    await update.effective_message.reply_text(
+        "🏆 Leaderboard posted & pinned ✅ Run /postleaderboard again anytime to "
+        "refresh it — it edits the same message instead of posting a new one."
+    )
 
 
 async def resetinvites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -264,6 +323,7 @@ def register(application):
     application.add_handler(CommandHandler("invites", invites_cmd))
     application.add_handler(CommandHandler(["leaderboard", "topinviters"], leaderboard_cmd))
     application.add_handler(CommandHandler("invitewinner", invitewinner_cmd))
+    application.add_handler(CommandHandler("postleaderboard", postleaderboard_cmd))
     application.add_handler(CommandHandler("resetinvites", resetinvites_cmd))
     application.add_handler(
         ChatMemberHandler(track_chat_member, ChatMemberHandler.CHAT_MEMBER)

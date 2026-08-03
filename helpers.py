@@ -138,4 +138,6 @@ def topic_kwargs(key: str) -> dict:
     val = db.get_setting(f"topic_{key}")
     if not val and key in ("sell", "trade"):
         val = db.get_setting("marketplace_topic")  # legacy /setmarketplace fallback
+    if not val and key == "invites":
+        val = db.get_setting("topic_giveaway")  # until a dedicated topic is assigned
     return {"message_thread_id": int(val)} if val else {}

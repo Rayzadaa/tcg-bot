@@ -50,7 +50,8 @@ events with RSVP + reminders, and group admin tools.
 | `/digest on\|off\|now` | admins | anywhere | weekly Sunday 10:00 digest of listings, events & giveaways |
 | `/mylink [new]` | anyone | DM | personal invite link (bot needs "Invite users via link"); joins through it are credited to that member |
 | `/invites`, `/leaderboard` | anyone | anywhere | invite contest: your score & rank, top 10 inviters (by DM) |
-| `/invitewinner [n] [prize]`, `/resetinvites` | admins | anywhere | announce the top inviters in the group; start a new contest season |
+| `/invitewinner [n] [prize]`, `/resetinvites` | admins | anywhere | announce the top inviters in the invites topic; start a new contest season |
+| `/postleaderboard` | admins | anywhere | post & pin the leaderboard in the invites topic; re-running edits it in place |
 | `/events` | anyone | anywhere | upcoming events with RSVP counts (answered by DM from the group) |
 | `/newevent` | admins | DM | create event → posted + pinned with RSVP buttons |
 | `/editevent <id>` | admins | DM | edit title/time/location/details; group post updates, time changes are announced |
@@ -76,7 +77,7 @@ events with RSVP + reminders, and group admin tools.
 
 If your group uses topics, send `/settopic <type>` **inside** the topic where that
 kind of post belongs. Types: `claimsales`, `sell`, `buy`, `trade`, `welcome`,
-`events`, `giveaway`. Example: open your *Claim Sales* topic and send
+`events`, `giveaway`, `invites`, `digest`. Example: open your *Claim Sales* topic and send
 `/settopic claimsales`; `sell` is for a members' WTS topic.
 `/settopic` alone shows current assignments; `/settopic sell off` resets one to General.
 

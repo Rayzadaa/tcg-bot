@@ -28,6 +28,7 @@ TOPIC_KEYS = {
     "welcome": "welcome messages & member verification (e.g. your Welcome topic)",
     "events": "events, RSVP posts & reminders (e.g. your Announcement topic)",
     "giveaway": "giveaways & winner announcements (e.g. your Giveaway topic)",
+    "invites": "the invite contest & leaderboard (e.g. your Invite Leaderboard topic)",
     "digest": "the weekly Sunday digest post (defaults to General)",
 }
 

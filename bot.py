@@ -100,6 +100,7 @@ ADMIN_HELP = """
 /unstrike — reply to a member: remove their latest strike
 /digest on|off|now — weekly Sunday summary post
 /invitewinner [n] [prize] — announce the top n inviters in the group
+/postleaderboard — post/refresh the pinned leaderboard in the invites topic
 /resetinvites — start a new invite-contest season
 /orders — recent invoices &amp; payment status
 /ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM
