@@ -17,6 +17,7 @@ from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 import config
 import db
 from helpers import (
+    admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
@@ -173,10 +174,7 @@ async def strike_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     admin = update.effective_user
     if not await is_group_admin(context, admin.id):
-        if update.effective_chat.type == "private":
-            await msg.reply_text("Only group admins can issue strikes.")
-        else:
-            await group_cleanup_note(update, context, "Only group admins can issue strikes.")
+        await admin_only_notice(update, context, "Issuing strikes")
         return
     if update.effective_chat.type == "private":
         await msg.reply_text(

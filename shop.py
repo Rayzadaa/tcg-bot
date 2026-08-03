@@ -35,6 +35,7 @@ import db
 import rep
 import trading
 from helpers import (
+    admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
@@ -518,7 +519,7 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Viewing orders")
         return
     rows = db.recent_invoices()
     if not rows:
@@ -541,7 +542,7 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def ship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Marking parcels shipped")
         return
     args = context.args or []
     if len(args) < 2 or not args[0].lstrip("RJ-rj").isdigit():
@@ -579,7 +580,7 @@ async def ship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def setpaynow_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Setting the PayNow QR")
         return
     args = context.args or []
     if not args:
@@ -601,7 +602,7 @@ async def setpaynow_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def setdelivery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Setting delivery options")
         return
     raw = " ".join(context.args) if context.args else ""
     if not raw:
@@ -618,7 +619,7 @@ async def setdelivery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def setshop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Setting the shop name")
         return
     name = " ".join(context.args) if context.args else ""
     if not name:

@@ -16,6 +16,7 @@ from telegram.ext import (
 import config
 import db
 from helpers import (
+    admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
@@ -205,6 +206,10 @@ def event_text(event) -> str:
 # ---------- create event conversation ----------
 
 async def newevent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    # check rights first, so a member is told why rather than sent to DM
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Creating events")
+        return ConversationHandler.END
     if update.effective_chat.type != "private":
         user = update.effective_user
         await group_cleanup_note(
@@ -214,9 +219,6 @@ async def newevent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         )
         return ConversationHandler.END
     if await require_setup(update) is None:
-        return ConversationHandler.END
-    if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can create events.")
         return ConversationHandler.END
     context.user_data.clear()
     await update.message.reply_text(
@@ -390,6 +392,9 @@ def _reschedule(application, event):
 
 
 async def editevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Editing events")
+        return ConversationHandler.END
     if update.effective_chat.type != "private":
         user = update.effective_user
         await group_cleanup_note(
@@ -397,9 +402,6 @@ async def editevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
             f"and send /editevent there.",
         )
-        return ConversationHandler.END
-    if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can edit events.")
         return ConversationHandler.END
     if not context.args or not context.args[0].isdigit():
         now = datetime.now(config.TZ)
@@ -540,7 +542,7 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancelevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can cancel events.")
+        await admin_only_notice(update, context, "Cancelling events")
         return
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("Usage: /cancelevent 3  (see /events for numbers)")

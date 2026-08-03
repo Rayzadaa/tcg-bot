@@ -11,6 +11,7 @@ from telegram.ext import (
 
 import db
 from helpers import (
+    admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
@@ -81,7 +82,7 @@ async def settopic_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can assign topics.")
+        await admin_only_notice(update, context, "Assigning topics")
         return
 
     if not context.args:
@@ -245,7 +246,7 @@ async def rules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def setrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can change the rules.")
+        await admin_only_notice(update, context, "Changing the rules")
         return
     text = update.message.text.partition(" ")[2].strip()
     if not text:
@@ -257,7 +258,7 @@ async def setrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def setwelcome_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can change the welcome message.")
+        await admin_only_notice(update, context, "Changing the welcome message")
         return
     text = update.message.text.partition(" ")[2].strip()
     if not text:
@@ -273,7 +274,7 @@ async def setwelcome_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _toggle(update, context, key: str, label: str, default: str = "off"):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Admins only.")
+        await admin_only_notice(update, context, f"/{key}")
         return
     arg = (context.args[0].lower() if context.args else "")
     if arg not in ("on", "off"):
@@ -317,7 +318,7 @@ async def requiretemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Changing listing expiry")
         return
     arg = context.args[0].lower() if context.args else ""
     if arg == "off":
@@ -340,7 +341,7 @@ async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def setpayment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can set payment instructions.")
+        await admin_only_notice(update, context, "Setting payment instructions")
         return
     text = update.message.text.partition(" ")[2].strip()
     if not text:
@@ -356,7 +357,7 @@ async def setpayment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def reopen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can reopen listings.")
+        await admin_only_notice(update, context, "Reopening listings")
         return
     if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("Usage: /reopen 12  (makes a claimed/closed listing open again)")
@@ -391,7 +392,7 @@ async def adminonly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can lock topics.")
+        await admin_only_notice(update, context, "Locking topics")
         return
     thread_id = update.message.message_thread_id
     if thread_id is None:

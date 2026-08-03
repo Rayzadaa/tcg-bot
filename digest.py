@@ -9,7 +9,7 @@ from telegram.ext import CommandHandler, ContextTypes
 import config
 import db
 import events
-from helpers import esc, is_group_admin, topic_kwargs
+from helpers import admin_only_notice, esc, is_group_admin, topic_kwargs
 from trading import listing_line
 
 
@@ -53,7 +53,7 @@ async def digest_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "The weekly digest")
         return
     arg = context.args[0].lower() if context.args else ""
     if arg == "now":

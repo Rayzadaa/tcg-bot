@@ -27,6 +27,7 @@ from telegram.ext import (
 
 import db
 from helpers import (
+    admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
@@ -210,7 +211,7 @@ async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def invitewinner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Announces the current top inviter(s) in the group as prize winners."""
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Announcing contest winners")
         return
     group_id = db.get_group_id()
     if group_id is None:
@@ -260,7 +261,7 @@ def leaderboard_post_text() -> str:
 async def postleaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Posts the leaderboard in the invites topic, then edits it in place."""
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Resetting the invite season")
         return
     group_id = db.get_group_id()
     if group_id is None:
@@ -301,7 +302,7 @@ async def postleaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def resetinvites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Starts a new contest season; past invites stay in the database."""
     if not await is_group_admin(context, update.effective_user.id):
-        await update.effective_message.reply_text("Admins only.")
+        await admin_only_notice(update, context, "Posting the leaderboard")
         return
     arg = (context.args[0].lower() if context.args else "")
     if arg == "confirm":

@@ -6,7 +6,15 @@ from telegram.constants import ParseMode
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
 
 import db
-from helpers import display_name, esc, is_group_admin, mention, require_setup, topic_kwargs
+from helpers import (
+    admin_only_notice,
+    display_name,
+    esc,
+    is_group_admin,
+    mention,
+    require_setup,
+    topic_kwargs,
+)
 
 
 def giveaway_text(g, entries) -> str:
@@ -32,7 +40,7 @@ async def giveaway_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if group_id is None:
         return
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can start giveaways.")
+        await admin_only_notice(update, context, "Starting giveaways")
         return
     prize = update.message.text.partition(" ")[2].strip()
     if not prize:
@@ -85,7 +93,7 @@ async def draw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if group_id is None:
         return
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can draw winners.")
+        await admin_only_notice(update, context, "Drawing giveaway winners")
         return
 
     active = db.active_giveaways()

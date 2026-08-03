@@ -112,6 +112,21 @@ async def group_cleanup_note(update: Update, context, note_text: str, reply_mark
         pass  # needs delete permission
 
 
+async def admin_only_notice(update: Update, context, action: str = "That command"):
+    """A member used an admin command: tell them, then tidy the group up."""
+    user = update.effective_user
+    if update.effective_chat.type == "private":
+        await update.effective_message.reply_text(
+            f"🔒 {action} is for admins only. Send /help to see everything you can use 🙂"
+        )
+        return
+    await group_cleanup_note(
+        update, context,
+        f"🔒 {mention(user.id, display_name(user))} — {action.lower()} is for admins "
+        f"only. Send /help to see everything you can use 🙂",
+    )
+
+
 async def dm_or_redirect(update: Update, context, text: str, parse_mode=None) -> bool:
     """Answers in DM. Used from a group, it DMs the user, deletes their command and
     leaves a self-deleting note. Returns False if the user never started the bot."""

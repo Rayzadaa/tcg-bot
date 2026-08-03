@@ -17,6 +17,7 @@ import rep
 import wants
 from helpers import (
     OFFER_TEXT_RE,
+    admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
@@ -564,7 +565,7 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def claimtemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Gives admins a copy-paste template for claim-sales posts."""
     if not await is_group_admin(context, update.effective_user.id):
-        await dm_or_redirect(update, context, "Only admins post claim sales 🙂")
+        await admin_only_notice(update, context, "The claim-sales template")
         return
     await dm_or_redirect(
         update, context,

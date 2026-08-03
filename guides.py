@@ -4,7 +4,13 @@ from telegram.constants import ParseMode
 from telegram.ext import CommandHandler, ContextTypes
 
 import db
-from helpers import dm_or_redirect, is_group_admin, require_setup, topic_kwargs
+from helpers import (
+    admin_only_notice,
+    dm_or_redirect,
+    is_group_admin,
+    require_setup,
+    topic_kwargs,
+)
 
 GUIDES = {
     "claimsales": (
@@ -170,7 +176,7 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if group_id is None:
         return
     if not await is_group_admin(context, update.effective_user.id):
-        await update.message.reply_text("Only group admins can post the guides.")
+        await admin_only_notice(update, context, "Posting the guides")
         return
 
     args = [a.lower() for a in (context.args or [])]
