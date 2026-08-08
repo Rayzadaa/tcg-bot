@@ -26,6 +26,7 @@ from telegram.ext import (
 import db
 from helpers import (
     OFFER_TEXT_RE,
+    admin_only_notice,
     display_name,
     esc,
     get_admin_ids,
@@ -34,9 +35,11 @@ from helpers import (
     mention,
     schedule_delete,
     start_chat_markup,
+    topic_kwargs,
 )
 from trading import (
     bundle_choices,
+    claim_instructions,
     edit_group_post_claimed,
     is_anon_listing,
     resolve_reply_listing,
@@ -59,20 +62,28 @@ def _is_shop(listing) -> bool:
     return bool(listing["shop"]) or is_anon_listing(listing)
 
 
-def _next_steps(listing) -> str:
+def _next_steps(listing, buyer_id: int) -> str:
     if _is_shop(listing):
-        return "🛒 It's in your cart — /cart to view, /invoice to pay."
-    return ("💬 Deal directly with the seller for payment & handoff. Once done, "
+        return claim_instructions(buyer_id)
+    return ("💬 Deal directly with the seller for payment &amp; handoff. Once done, "
             "the seller marks it sold via /mylistings — that builds rep for both of you.")
 
 
+async def _admin_ids(context) -> set[int]:
+    ids = set(await get_admin_ids(context))
+    owner = db.get_setting("owner_id")
+    if owner:
+        ids.add(int(owner))
+    return ids
+
+
 async def _seller_ids(context, listing) -> set[int]:
-    """Who may act on an offer: the seller, or every admin for shop stock."""
-    if is_anon_listing(listing):
-        ids = set(await get_admin_ids(context))
-        owner = db.get_setting("owner_id")
-        if owner:
-            ids.add(int(owner))
+    """Who may act on an offer. All admins for shop stock — a claim-sales card
+    belongs to the team, and the admin who posted may not have DMs open."""
+    if _is_shop(listing):
+        ids = await _admin_ids(context)
+        if listing["user_id"] and listing["user_id"] > 0:
+            ids.add(listing["user_id"])
         return ids
     return {listing["user_id"]}
 
@@ -80,7 +91,7 @@ async def _seller_ids(context, listing) -> set[int]:
 async def _may_act(context, listing, user_id: int) -> bool:
     if user_id == listing["user_id"]:
         return True
-    return is_anon_listing(listing) and await is_group_admin(context, user_id)
+    return _is_shop(listing) and await is_group_admin(context, user_id)
 
 
 # ---------- making an offer (shared core) ----------
@@ -140,15 +151,29 @@ async def _place_offer(context, listing, user, amount) -> tuple[bool, str, bool]
         except Exception:
             continue
     if not delivered:
-        db.set_offer_status(offer_id, "withdrawn")
-        try:
-            await context.bot.send_message(
-                user.id,
-                "⚠️ I couldn't reach the seller by DM — try again later or PM them directly.",
-            )
-        except Exception:
-            pass
-        return False, "⚠️ The seller can't be reached right now — try again later.", False
+        # nobody has DMs open — keep the offer and flag it in the group so the
+        # admins/seller still see it, instead of it disappearing silently
+        group_id = db.get_group_id()
+        if group_id:
+            try:
+                await context.bot.send_message(
+                    group_id,
+                    f"💰 <b>Offer pending review</b> — ${amount:.2f} on listing "
+                    f"#{listing['id']} ({esc(listing['card'])}) from "
+                    f"{mention(user.id, display_name(user))}.\n"
+                    f"⚠️ I couldn't DM anyone about it. "
+                    + ("Admins: press <b>Start</b> on me, then use /offers to "
+                       "reply." if _is_shop(listing) else
+                       "Seller: press <b>Start</b> on me to accept or decline."),
+                    parse_mode=ParseMode.HTML,
+                    **topic_kwargs("claimsales" if _is_shop(listing) else "sell"),
+                )
+            except Exception:
+                pass
+        return True, (
+            "✅ <b>Offer</b> recorded — the seller will be notified. "
+            "(They may need to open the bot first.)"
+        ), True
     if _is_shop(listing):
         return True, "✅ <b>Offer</b> sent for admin review!", True
     return True, "✅ <b>Offer</b> sent — the seller will respond privately!", True
@@ -211,6 +236,49 @@ async def offer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await respond(text, markup=markup)
 
 
+async def offers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/offers — every offer still waiting on you, with the buttons attached."""
+    user = update.effective_user
+    is_admin = await is_group_admin(context, user.id)
+    rows = db.live_offers()
+    mine = []
+    for offer in rows:
+        listing = db.get_listing(offer["listing_id"])
+        if listing is None:
+            continue
+        if listing["user_id"] == user.id or (_is_shop(listing) and is_admin):
+            mine.append((offer, listing))
+    if update.effective_chat.type != "private":
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /offers there ({len(mine)} waiting).",
+        )
+        return
+    if not mine:
+        await update.message.reply_text("📭 No offers waiting on you right now.")
+        return
+    await update.message.reply_text(f"💰 <b>{len(mine)} offer(s) waiting on you</b>",
+                                    parse_mode=ParseMode.HTML)
+    for offer, listing in mine:
+        if offer["status"] == "countered":
+            body = (f"↩️ You countered <b>${offer['counter_amount']:.2f}</b> — waiting "
+                    f"on {esc(offer['buyer_name'])}.")
+            keyboard = None
+        else:
+            body = f"🙋 {esc(offer['buyer_name'])} offers <b>${offer['amount']:.2f}</b>"
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Accept", callback_data=f"ofr:{offer['id']}:acc"),
+                InlineKeyboardButton("↩️ Counter", callback_data=f"ofr:{offer['id']}:ctr"),
+                InlineKeyboardButton("❌ Decline", callback_data=f"ofr:{offer['id']}:dec"),
+            ]])
+        await update.message.reply_text(
+            f"🃏 <b>#{listing['id']} {esc(listing['card'])}</b>\n"
+            f"🏷 Asking: {esc(listing['price_or_want']) or '—'}\n{body}",
+            parse_mode=ParseMode.HTML, reply_markup=keyboard,
+        )
+
+
 async def text_offer_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Plain 'Offer 90' replies on listing posts — the comment-to-buy flow."""
     msg = update.effective_message
@@ -236,6 +304,13 @@ async def text_offer_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
         schedule_delete(context, hint, delay=120)
         return
     if listing is None:
+        # don't fail silently — the member deliberately tried to make an offer
+        hint = await msg.reply_text(
+            "💰 Reply with <b>Offer &lt;amount&gt;</b> directly to a card post to "
+            "make an offer on it 🙂",
+            parse_mode=ParseMode.HTML,
+        )
+        schedule_delete(context, hint, delay=90)
         return
     amount = _amount(m.group(1))
     if amount is None:
@@ -337,7 +412,7 @@ async def seller_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🤝 <b>Offer Accepted</b>\n\n"
             f"Product: {esc(listing['card'])} (#{listing['id']})\n"
             f"Price: <b>${offer['amount']:.2f}</b>\n\n"
-            f"{_next_steps(listing)}",
+            f"{_next_steps(listing, offer['buyer_id'])}",
             parse_mode=ParseMode.HTML,
         )
     except Exception:
@@ -459,7 +534,7 @@ async def buyer_counter_action(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.edit_message_text(
             f"✅ You accepted the counter offer of <b>${price:.2f}</b>!\n\n"
             f"Product: {esc(listing['card'])} (#{listing['id']})\n\n"
-            f"{_next_steps(listing)}",
+            f"{_next_steps(listing, offer['buyer_id'])}",
             parse_mode=ParseMode.HTML,
         )
     except Exception:
@@ -490,6 +565,7 @@ def register(application):
     )
     application.add_handler(counter_conv)
     application.add_handler(CommandHandler("offer", offer_cmd))
+    application.add_handler(CommandHandler("offers", offers_cmd))
     application.add_handler(CallbackQueryHandler(seller_action, pattern=r"^ofr:\d+:(acc|dec)$"))
     application.add_handler(
         CallbackQueryHandler(buyer_counter_action, pattern=r"^ofc:\d+:(acc|dec)$")

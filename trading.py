@@ -586,6 +586,24 @@ async def claimtemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def claim_instructions(user_id: int) -> str:
+    """Exactly what a buyer must do (and fill in) after securing a card."""
+    lines = ["📋 <b>What happens next — all in this chat:</b>"]
+    if db.get_address(user_id) is None:
+        lines.append(
+            "1️⃣ Send /address with your shipping details in this format:\n"
+            "<pre>Name:\nAddress:\nUnit No.:\nPostal:\nContact:</pre>"
+        )
+    else:
+        lines.append(
+            "1️⃣ /address — check your saved shipping details are still correct"
+        )
+    lines.append("2️⃣ /invoice — choose delivery, get your invoice + PayNow QR")
+    lines.append("3️⃣ Pay, then send your payment screenshot here for approval")
+    lines.append("\n🛒 /cart shows everything you've claimed · /cancelpay to pay later")
+    return "\n".join(lines)
+
+
 async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
     listing, siblings = resolve_reply_listing(
         msg.reply_to_message.message_id, msg.text or msg.caption or ""
@@ -623,14 +641,11 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
         await context.bot.send_message(
             user.id,
             f"🎉 <b>You claimed listing #{listing['id']}!</b>\n"
-            f"🃏 {esc(listing['card'])}\n"
+            f"🃏 <b>{esc(listing['card'])}</b>\n"
+            f"📝 {esc(listing['details'])}\n"
             f"💵 Price: {esc(price)}\n"
             f"👤 Seller: {seller_html(listing)}\n\n"
-            f"🛒 It's in your cart now! In this chat:\n"
-            f"/cart — view your cart &amp; total\n"
-            f"/invoice — choose delivery, get your invoice &amp; pay\n"
-            f"/address — save your shipping details\n\n"
-            f"📸 After paying, send your payment screenshot here for approval.",
+            + claim_instructions(user.id),
             parse_mode=ParseMode.HTML,
         )
     except Exception:

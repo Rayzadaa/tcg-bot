@@ -575,6 +575,16 @@ def set_offer_counter(offer_id: int, amount: float) -> bool:
         return cur.rowcount > 0
 
 
+def live_offers(limit=20):
+    """Offers still awaiting a response, newest first."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM offers WHERE status IN ('pending', 'countered') "
+            "ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
 def seconds_since_last_offer(buyer_id: int) -> float | None:
     with get_conn() as conn:
         row = conn.execute(
