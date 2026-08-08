@@ -17,7 +17,8 @@ Admins:
 """
 import io
 import re
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -48,6 +49,30 @@ from helpers import (
 ADDRESS = 0  # conversation state
 
 DELIVERY_DEFAULT = "Meetup:0|Normal Mail:2|Tracked Mailing:4"
+
+# stored beside the database so it survives redeploys on a mounted volume
+LOGO_PATH = Path(db.DB_PATH).parent / "invoice_logo.png"
+
+TZ_LABELS = {
+    "Asia/Singapore": "SGT", "Asia/Kuala_Lumpur": "MYT", "Asia/Jakarta": "WIB",
+    "Asia/Manila": "PHT", "Asia/Bangkok": "ICT", "Asia/Tokyo": "JST",
+    "Asia/Hong_Kong": "HKT", "UTC": "UTC",
+}
+
+
+def local_time_label(utc_str: str) -> str:
+    """created_at is stored in UTC by SQLite — show it in the group's timezone."""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(utc_str, fmt).replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        local = dt.astimezone(config.TZ)
+        label = TZ_LABELS.get(
+            str(config.CONFIG.get("timezone", "")), local.strftime("%Z")
+        )
+        return f"{local.strftime('%d %b %Y, %I:%M %p')} {label}".strip()
+    return utc_str or ""
 
 _PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
 
@@ -208,11 +233,22 @@ def build_invoice_pdf(invoice, items, address_text: str | None, shop_name: str) 
     from fpdf import FPDF
     pdf = FPDF()
     pdf.add_page()
+
+    # logo banner across the top, when one has been set with /setlogo
+    if LOGO_PATH.exists():
+        try:
+            usable = pdf.w - 2 * pdf.l_margin
+            pdf.image(str(LOGO_PATH), x=pdf.l_margin, y=pdf.t_margin, w=usable)
+            pdf.set_y(pdf.get_y() + 4)
+        except Exception:
+            pass  # unreadable image shouldn't stop the invoice
+
     pdf.set_font("Helvetica", "B", 20)
     pdf.cell(0, 12, _latin(shop_name), new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(0, 7, f"Invoice {invoice_no(invoice['id'])}", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 7, f"Date: {invoice['created_at']} UTC", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, _latin(f"Date: {local_time_label(invoice['created_at'])}"),
+             new_x="LMARGIN", new_y="NEXT")
     pdf.cell(0, 7, _latin(f"Bill to: {invoice['user_name']}"), new_x="LMARGIN", new_y="NEXT")
     if address_text:
         pdf.set_font("Helvetica", "", 9)
@@ -506,7 +542,7 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = []
     for inv in rows:
         line = (f"🧾 <b>{invoice_no(inv['id'])}</b> — ${inv['total']:.2f} "
-                f"({inv['delivery']}, {inv['created_at'][:10]})")
+                f"({inv['delivery']}, {local_time_label(inv['created_at'])})")
         if inv["tracking"]:
             line += f"\n   📦 {esc(inv['tracking'])} ({esc(inv['carrier'] or 'courier')})"
         lines.append(line)
@@ -617,6 +653,46 @@ async def setdelivery_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(f"✅ Delivery options: {opts}")
 
 
+async def setlogo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send the logo as a photo with /setlogo as its caption (or reply to one)."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Setting the invoice logo")
+        return
+    msg = update.effective_message
+    if context.args and context.args[0].lower() in ("off", "remove", "clear"):
+        LOGO_PATH.unlink(missing_ok=True)
+        await msg.reply_text("🗑 Logo removed — invoices will show the shop name only.")
+        return
+
+    source = msg if msg.photo or msg.document else msg.reply_to_message
+    file_id = None
+    if source is not None:
+        if source.photo:
+            file_id = source.photo[-1].file_id
+        elif source.document and (source.document.mime_type or "").startswith("image/"):
+            file_id = source.document.file_id
+    if file_id is None:
+        await msg.reply_text(
+            "🖼 To set the invoice logo, send me the image with <b>/setlogo</b> as its "
+            "caption — or reply /setlogo to an image you've already sent.\n"
+            "Send /setlogo off to remove it.\n\n"
+            "Tip: a wide banner works best (it spans the top of the invoice).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    try:
+        tg_file = await context.bot.get_file(file_id)
+        LOGO_PATH.parent.mkdir(parents=True, exist_ok=True)
+        await tg_file.download_to_drive(custom_path=str(LOGO_PATH))
+    except Exception:
+        await msg.reply_text("⚠️ I couldn't save that image — please try again.")
+        return
+    await msg.reply_text(
+        f"✅ Logo saved — it'll appear at the top of every invoice.\n"
+        f"Send /invoice on a test claim to preview it, or /setlogo off to remove."
+    )
+
+
 async def setshop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
         await admin_only_notice(update, context, "Setting the shop name")
@@ -673,6 +749,16 @@ def register(application):
     application.add_handler(CommandHandler("setpaynow", setpaynow_cmd))
     application.add_handler(CommandHandler("setdelivery", setdelivery_cmd))
     application.add_handler(CommandHandler("setshop", setshop_cmd))
+    application.add_handler(CommandHandler("setlogo", setlogo_cmd))
+    # a photo captioned /setlogo arrives as a caption entity, not a text command
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & (filters.PHOTO | filters.Document.IMAGE)
+            & filters.CaptionRegex(r"^/setlogo"),
+            setlogo_cmd,
+        ),
+        group=6,
+    )
     application.add_handler(CallbackQueryHandler(delivery_callback, pattern=r"^delv:\d+$"))
     application.add_handler(CallbackQueryHandler(pay_callback, pattern=r"^payok:\d+:(yes|no)$"))
     # after the conversations in group 0, so /sell photo steps keep priority

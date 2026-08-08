@@ -108,6 +108,7 @@ ADMIN_HELP = """
 /setpaynow &lt;UEN|mobile&gt; &lt;name&gt; — PayNow QR on invoices
 /setdelivery Meetup:0 | Mail:2 — delivery options &amp; fees
 /setshop &lt;name&gt; — shop name printed on invoices
+/setlogo — send your logo image captioned /setlogo (off to remove)
 /setpayment &lt;text&gt; — fallback payment instructions
 /reopen &lt;id&gt; — release a claim / reopen a listing
 /claimtemplate — copy-paste template for posting a claim sale
