@@ -1,0 +1,38 @@
+name: Weekly audit
+
+# Mondays 09:07 SGT (01:07 UTC) — plus on demand and on every push to master.
+on:
+  schedule:
+    - cron: "7 1 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run the feature + security self test
+        run: python selftest.py
+
+      - name: Check every module imports cleanly
+        env:
+          BOT_TOKEN: "0:ci"
+        run: |
+          python - <<'PY'
+          import config; config.init()
+          import admin, bot, db, digest, events, giveaway, guides
+          import helpers, invites, offers, rep, report, shop, trading, wants
+          print("all modules import OK")
+          PY
