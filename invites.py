@@ -13,6 +13,8 @@ Members: /mylink (personal link) · /invites (score & rank) · /leaderboard
 Admins:  /invitewinner [n] (announce the top n in the group as prize winners)
          /resetinvites (start a fresh contest season)
 """
+import logging
+import re
 import types
 
 from telegram import Update
@@ -41,6 +43,22 @@ MEDALS = ("🥇", "🥈", "🥉")
 
 JOINED_STATUSES = ("member", "administrator", "creator", "restricted")
 GONE_STATUSES = ("left", "kicked")
+
+# personal links are named "inv<user_id>" when created, so ownership survives
+# even if the link→owner table is lost (e.g. a database reset)
+LINK_NAME_RE = re.compile(r"^inv(\d+)$")
+
+
+def link_owner_id(invite_link) -> int | None:
+    """Who a bot-created personal link belongs to: the stored mapping first,
+    then the link's own name as a fallback."""
+    if invite_link is None:
+        return None
+    owner = db.invite_link_owner(invite_link.invite_link)
+    if owner is not None:
+        return owner["user_id"]
+    m = LINK_NAME_RE.match(invite_link.name or "")
+    return int(m.group(1)) if m else None
 
 
 def season_start():
@@ -80,21 +98,33 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now = cmu.new_chat_member.status
     member = cmu.new_chat_member.user
 
+    db.set_setting("last_chat_member_event", db.now_utc())
+    logging.info(
+        "chat_member: %s (%s) %s -> %s, link=%s",
+        display_name(member), member.id, was, now,
+        getattr(cmu.invite_link, "invite_link", None),
+    )
+
     if was in GONE_STATUSES and now in JOINED_STATUSES:
         inviter = None
         if cmu.invite_link is not None:
             # personal links are created BY THE BOT, so Telegram reports the bot
             # as their creator — map the link back to the member who owns it
-            owner = db.invite_link_owner(cmu.invite_link.invite_link)
-            if owner is not None:
+            owner_id = link_owner_id(cmu.invite_link)
+            if owner_id is not None:
+                stored = db.get_invite_link(owner_id)
+                name = stored["user_name"] if stored else str(owner_id)
                 inviter = types.SimpleNamespace(
-                    id=owner["user_id"], full_name=owner["user_name"],
-                    first_name=owner["user_name"], is_bot=False,
+                    id=owner_id, full_name=name, first_name=name, is_bot=False,
                 )
-            else:
+            elif cmu.invite_link.creator and not cmu.invite_link.creator.is_bot:
                 inviter = cmu.invite_link.creator   # a link a human made
         elif cmu.from_user is not None and cmu.from_user.id != member.id:
             inviter = cmu.from_user                 # added directly
+        logging.info(
+            "invite credit: %s -> inviter %s",
+            member.id, getattr(inviter, "id", None),
+        )
         if _credit(member, inviter):
             try:
                 await context.bot.send_message(
@@ -299,6 +329,62 @@ async def postleaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+async def invitecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Diagnoses why invites might not be tracking."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "The invite diagnostics")
+        return
+    group_id = db.get_group_id()
+    lines = ["🔧 <b>Invite tracking check</b>"]
+    if group_id is None:
+        await update.effective_message.reply_text(
+            "The bot isn't linked to a group yet — run /setup in the group."
+        )
+        return
+
+    # 1. is the bot an admin? Telegram only sends join events to admin bots
+    try:
+        me = await context.bot.get_chat_member(group_id, context.bot.id)
+        is_admin = me.status == "administrator"
+        can_invite = bool(getattr(me, "can_invite_users", False))
+        lines.append(
+            f"{'✅' if is_admin else '❌'} Bot is a group admin: {me.status}"
+            + ("" if is_admin else "\n   → join events are ONLY sent to admin bots")
+        )
+        lines.append(
+            f"{'✅' if can_invite else '❌'} Can invite via link: {can_invite}"
+            + ("" if can_invite else "\n   → needed for /mylink")
+        )
+    except Exception as exc:
+        lines.append(f"⚠️ Couldn't read my permissions: {esc(str(exc)[:80])}")
+
+    # 2. have any join/leave events ever arrived?
+    last = db.get_setting("last_chat_member_event")
+    lines.append(
+        f"{'✅' if last else '❌'} Join/leave events seen: "
+        + (f"last at {last} UTC" if last else "NEVER")
+        + ("" if last else "\n   → make the bot an admin, then have someone join")
+    )
+
+    # 3. links and credits
+    with db.get_conn() as conn:
+        links = conn.execute("SELECT COUNT(*) AS n FROM invite_links").fetchone()["n"]
+        total = conn.execute("SELECT COUNT(*) AS n FROM invites").fetchone()["n"]
+        joined = conn.execute(
+            "SELECT COUNT(*) AS n FROM invites WHERE status = 'joined'"
+        ).fetchone()["n"]
+    lines.append(f"🔗 Personal links issued: {links}")
+    lines.append(f"👥 Invites recorded: {total} ({joined} still counting)")
+    start = season_start()
+    if start:
+        lines.append(f"📅 Season started: {start} UTC (earlier invites don't count)")
+    lines.append(
+        "\n<i>Note: someone already in the group can't be credited — a link only "
+        "scores when a NEW member joins with it.</i>"
+    )
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 async def resetinvites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Starts a new contest season; past invites stay in the database."""
     if not await is_group_admin(context, update.effective_user.id):
@@ -325,6 +411,7 @@ def register(application):
     application.add_handler(CommandHandler(["leaderboard", "topinviters"], leaderboard_cmd))
     application.add_handler(CommandHandler("invitewinner", invitewinner_cmd))
     application.add_handler(CommandHandler("postleaderboard", postleaderboard_cmd))
+    application.add_handler(CommandHandler("invitecheck", invitecheck_cmd))
     application.add_handler(CommandHandler("resetinvites", resetinvites_cmd))
     application.add_handler(
         ChatMemberHandler(track_chat_member, ChatMemberHandler.CHAT_MEMBER)
