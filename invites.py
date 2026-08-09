@@ -35,6 +35,7 @@ from helpers import (
     esc,
     group_cleanup_note,
     is_group_admin,
+    local_time_label,
     mention,
     topic_kwargs,
 )
@@ -362,7 +363,7 @@ async def invitecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     last = db.get_setting("last_chat_member_event")
     lines.append(
         f"{'✅' if last else '❌'} Join/leave events seen: "
-        + (f"last at {last} UTC" if last else "NEVER")
+        + (f"last at {local_time_label(last)}" if last else "NEVER")
         + ("" if last else "\n   → make the bot an admin, then have someone join")
     )
 
@@ -377,7 +378,8 @@ async def invitecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines.append(f"👥 Invites recorded: {total} ({joined} still counting)")
     start = season_start()
     if start:
-        lines.append(f"📅 Season started: {start} UTC (earlier invites don't count)")
+        lines.append(f"📅 Season started: {local_time_label(start)} "
+                     f"(earlier invites don't count)")
     lines.append(
         "\n<i>Note: someone already in the group can't be credited — a link only "
         "scores when a NEW member joins with it.</i>"
@@ -400,7 +402,7 @@ async def resetinvites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     start = season_start()
     await update.effective_message.reply_text(
-        f"Current season started: {start or 'the beginning'}\n"
+        f"Current season started: {local_time_label(start) if start else 'the beginning'}\n"
         f"Send /resetinvites confirm to start a new season and clear the leaderboard."
     )
 

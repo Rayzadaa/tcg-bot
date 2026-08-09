@@ -17,7 +17,7 @@ Admins:
 """
 import io
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -43,6 +43,7 @@ from helpers import (
     get_admin_ids,
     group_cleanup_note,
     is_group_admin,
+    local_time_label,
     mention,
 )
 
@@ -53,26 +54,6 @@ DELIVERY_DEFAULT = "Meetup:0|Normal Mail:2|Tracked Mailing:4"
 # stored beside the database so it survives redeploys on a mounted volume
 LOGO_PATH = Path(db.DB_PATH).parent / "invoice_logo.png"
 
-TZ_LABELS = {
-    "Asia/Singapore": "SGT", "Asia/Kuala_Lumpur": "MYT", "Asia/Jakarta": "WIB",
-    "Asia/Manila": "PHT", "Asia/Bangkok": "ICT", "Asia/Tokyo": "JST",
-    "Asia/Hong_Kong": "HKT", "UTC": "UTC",
-}
-
-
-def local_time_label(utc_str: str) -> str:
-    """created_at is stored in UTC by SQLite — show it in the group's timezone."""
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-        try:
-            dt = datetime.strptime(utc_str, fmt).replace(tzinfo=timezone.utc)
-        except (TypeError, ValueError):
-            continue
-        local = dt.astimezone(config.TZ)
-        label = TZ_LABELS.get(
-            str(config.CONFIG.get("timezone", "")), local.strftime("%Z")
-        )
-        return f"{local.strftime('%d %b %Y, %I:%M %p')} {label}".strip()
-    return utc_str or ""
 
 _PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
 

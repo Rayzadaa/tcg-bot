@@ -2,12 +2,35 @@
 import html
 import re
 import time
+from datetime import datetime, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
+import config
 import db
+
+TZ_LABELS = {
+    "Asia/Singapore": "SGT", "Asia/Kuala_Lumpur": "MYT", "Asia/Jakarta": "WIB",
+    "Asia/Manila": "PHT", "Asia/Bangkok": "ICT", "Asia/Tokyo": "JST",
+    "Asia/Hong_Kong": "HKT", "UTC": "UTC",
+}
+
+
+def local_time_label(utc_str: str) -> str:
+    """Timestamps are stored in UTC by SQLite — show them in the group's timezone."""
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(utc_str, fmt).replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        local = dt.astimezone(config.TZ)
+        label = TZ_LABELS.get(
+            str(config.CONFIG.get("timezone", "")), local.strftime("%Z")
+        )
+        return f"{local.strftime('%d %b %Y, %I:%M %p')} {label}".strip()
+    return utc_str or ""
 
 # plain-text "Offer 90" / "offer $90.50" replies, optionally "Offer 90 #12"
 # to pick one card out of a multi-card post
