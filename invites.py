@@ -15,6 +15,7 @@ Admins:  /invitewinner [n] (announce the top n in the group as prize winners)
 """
 import logging
 import re
+import time
 import types
 
 from telegram import Update
@@ -330,6 +331,40 @@ async def postleaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+async def creditinvite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reply to a member with /creditinvite [n] to credit invites the bot missed."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Crediting invites")
+        return
+    msg = update.effective_message
+    reply = msg.reply_to_message
+    if reply is None or reply.from_user is None or reply.from_user.is_bot:
+        await msg.reply_text(
+            "Reply to the inviter's message with /creditinvite [how many]\n"
+            "Example: reply /creditinvite 2 to credit them with 2 invites."
+        )
+        return
+    args = context.args or []
+    count = int(args[0]) if args and args[0].isdigit() else 1
+    count = max(1, min(count, 20))
+    inviter = reply.from_user
+    name = display_name(inviter)
+    # synthetic negative ids keep the one-credit-per-person key intact while
+    # marking these as manually granted rather than tracked joins
+    added = 0
+    for _ in range(count):
+        marker = -abs(int(time.time() * 1000) + added)
+        if db.add_invite(marker, "manual credit", inviter.id, name):
+            added += 1
+    total = db.invite_count(inviter.id, season_start())
+    logging.info("manual invite credit: +%d to %s (%s)", added, name, inviter.id)
+    await msg.reply_text(
+        f"✅ Credited {esc(name)} with {added} invite(s) — now on <b>{total}</b>.\n"
+        f"Refresh the board with /postleaderboard.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def invitecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Diagnoses why invites might not be tracking."""
     if not await is_group_admin(context, update.effective_user.id):
@@ -359,13 +394,23 @@ async def invitecheck_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         lines.append(f"⚠️ Couldn't read my permissions: {esc(str(exc)[:80])}")
 
-    # 2. have any join/leave events ever arrived?
+    # 2. have any join/leave events arrived since this build started?
     last = db.get_setting("last_chat_member_event")
-    lines.append(
-        f"{'✅' if last else '❌'} Join/leave events seen: "
-        + (f"last at {local_time_label(last)}" if last else "NEVER")
-        + ("" if last else "\n   → make the bot an admin, then have someone join")
-    )
+    started = db.get_setting("bot_started_at")
+    if last:
+        lines.append(f"✅ Join/leave events seen: last at {local_time_label(last)}")
+    elif started:
+        lines.append(
+            f"⏳ Join/leave events seen: none since the bot restarted "
+            f"({local_time_label(started)})\n"
+            f"   → this is normal if nobody has joined since then. Ask a friend "
+            f"who is NOT in the group to join with your /mylink to test."
+        )
+    else:
+        lines.append(
+            "❌ Join/leave events seen: NEVER\n"
+            "   → the bot must be a group admin to receive them"
+        )
 
     # 3. links and credits
     with db.get_conn() as conn:
@@ -414,6 +459,7 @@ def register(application):
     application.add_handler(CommandHandler("invitewinner", invitewinner_cmd))
     application.add_handler(CommandHandler("postleaderboard", postleaderboard_cmd))
     application.add_handler(CommandHandler("invitecheck", invitecheck_cmd))
+    application.add_handler(CommandHandler("creditinvite", creditinvite_cmd))
     application.add_handler(CommandHandler("resetinvites", resetinvites_cmd))
     application.add_handler(
         ChatMemberHandler(track_chat_member, ChatMemberHandler.CHAT_MEMBER)

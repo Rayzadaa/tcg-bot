@@ -173,6 +173,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(application: Application):
+    db.set_setting("bot_started_at", db.now_utc())
+    logging.info("Subscribed update types: %s", [str(t) for t in Update.ALL_TYPES])
     events.reschedule_all(application)
     application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
     application.job_queue.run_repeating(shop.reminder_job, interval=12 * 3600, first=900)
