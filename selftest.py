@@ -1,0 +1,723 @@
+"""End-to-end self test: drives every feature the way a member or admin would.
+
+Run with:  python selftest.py
+Exits non-zero if anything fails, so it can gate a deploy or a weekly audit.
+
+Nothing here touches Telegram or the live database — it swaps in a temporary
+DB and a fake Bot that records what would have been sent.
+"""
+import asyncio
+import os
+import sys
+import tempfile
+import types
+
+os.environ.setdefault("BOT_TOKEN", "0:selftest")
+os.environ.setdefault("TIMEZONE", "Asia/Singapore")
+_TMP = tempfile.mkdtemp(prefix="tcgbot-selftest-")
+os.environ["DB_PATH"] = os.path.join(_TMP, "selftest.db")
+
+import config  # noqa: E402
+
+config.init()
+import db  # noqa: E402
+
+db.init_db()
+
+import admin, digest, events, giveaway, guides, helpers, invites  # noqa: E402
+import offers, rep, report, shop, trading, wants  # noqa: E402
+
+GROUP = -1001234567890
+ADMIN_A, ADMIN_B = 10, 11
+SELLER, BUYER, OTHER = 555, 777, 888
+CLAIM_TOPIC, WTS_TOPIC = 42, 43
+
+RESULTS = []
+
+
+def check(name: str, ok: bool, detail: str = ""):
+    RESULTS.append((name, bool(ok), detail))
+    print(f"{'  PASS  ' if ok else '  FAIL  '}{name}" + (f"  — {detail}" if detail and not ok else ""))
+
+
+def section(title):
+    print(f"\n=== {title} ===")
+
+
+# ---------- fakes ----------
+
+class FakeJobQueue:
+    def __init__(self):
+        self.jobs = []
+
+    def run_once(self, cb, delay, data=None, name=None):
+        self.jobs.append((delay, data))
+
+    def run_repeating(self, *a, **k):
+        pass
+
+    def run_daily(self, *a, **k):
+        pass
+
+    def jobs_list(self):
+        return self.jobs
+
+
+class FakeBot:
+    username = "RyujinBot"
+    id = 999
+
+    def __init__(self, unreachable=(), admins=(ADMIN_A, ADMIN_B)):
+        self.unreachable = set(unreachable)
+        self.admins = admins
+        self.sent, self.edits, self.deleted, self.docs, self.photos = [], [], [], [], []
+        self.forwards, self.pins, self.banned, self.restricted = [], [], [], []
+        self._mid = 5000
+
+    def _next(self):
+        self._mid += 1
+        return self._mid
+
+    async def send_message(self, chat_id, text, **kw):
+        if chat_id in self.unreachable:
+            raise RuntimeError("Forbidden: bot can't initiate conversation with a user")
+        self.sent.append((chat_id, text, kw.get("reply_markup")))
+        return types.SimpleNamespace(chat_id=chat_id, message_id=self._next())
+
+    async def send_photo(self, chat_id, photo=None, caption=None, **kw):
+        self.photos.append((chat_id, caption))
+        return types.SimpleNamespace(chat_id=chat_id, message_id=self._next())
+
+    async def send_document(self, chat_id, document=None, filename=None, caption=None, **kw):
+        self.docs.append((chat_id, filename, caption, document))
+        return types.SimpleNamespace(chat_id=chat_id, message_id=self._next())
+
+    async def send_media_group(self, *a, **k):
+        return []
+
+    async def edit_message_text(self, text, chat_id=None, message_id=None, **kw):
+        self.edits.append((chat_id, message_id, text))
+
+    async def edit_message_caption(self, chat_id=None, message_id=None, caption=None, **kw):
+        self.edits.append((chat_id, message_id, caption))
+
+    async def edit_message_reply_markup(self, *a, **k):
+        pass
+
+    async def delete_message(self, chat_id, message_id, **kw):
+        self.deleted.append(message_id)
+
+    async def forward_message(self, chat_id, from_chat_id, message_id, **kw):
+        self.forwards.append((chat_id, message_id))
+
+    async def pin_chat_message(self, chat_id, message_id, **kw):
+        self.pins.append(message_id)
+
+    async def ban_chat_member(self, chat_id, user_id, **kw):
+        self.banned.append(user_id)
+
+    async def restrict_chat_member(self, chat_id, user_id, **kw):
+        self.restricted.append(user_id)
+
+    async def get_chat_member(self, chat_id, user_id):
+        return types.SimpleNamespace(status="administrator", can_invite_users=True)
+
+    async def get_chat_administrators(self, chat_id):
+        return [types.SimpleNamespace(user=types.SimpleNamespace(id=i, is_bot=False))
+                for i in self.admins]
+
+    async def create_chat_invite_link(self, chat_id, name=None, **kw):
+        return types.SimpleNamespace(
+            invite_link=f"https://t.me/+{name}", creator=types.SimpleNamespace(
+                id=self.id, full_name="RyujinBot", first_name="R", is_bot=True),
+            name=name)
+
+    async def get_file(self, file_id):
+        class F:
+            async def download_to_drive(self, custom_path=None):
+                from PIL import Image
+                Image.new("RGB", (600, 300), (10, 70, 55)).save(custom_path)
+        return F()
+
+    def to_chat(self, chat_id):
+        return [t for c, t, *_ in self.sent if c == chat_id]
+
+
+def ctx(bot=None, args=None, user_data=None):
+    c = types.SimpleNamespace(
+        bot=bot or FakeBot(), job_queue=FakeJobQueue(), args=args or [],
+        user_data=user_data if user_data is not None else {},
+    )
+    c.application = types.SimpleNamespace(job_queue=c.job_queue)
+    return c
+
+
+def user(uid, name="Member", username=None, is_bot=False):
+    return types.SimpleNamespace(id=uid, full_name=name, first_name=name,
+                                 is_bot=is_bot, username=username)
+
+
+def dm_update(uid, text="/x", name="Member", photo=False):
+    u = user(uid, name)
+    m = types.SimpleNamespace(
+        chat_id=uid, message_id=1, message_thread_id=None, reply_to_message=None,
+        from_user=u, text=None if photo else text, caption=None,
+        photo=[types.SimpleNamespace(file_id="ph")] if photo else None,
+        document=None, media_group_id=None, sender_chat=None, replies=[], deleted=False)
+
+    async def delete():
+        m.deleted = True
+
+    async def reply_text(t, **kw):
+        m.replies.append((t, kw.get("reply_markup")))
+        return types.SimpleNamespace(chat_id=uid, message_id=2)
+
+    m.delete, m.reply_text = delete, reply_text
+    return types.SimpleNamespace(
+        effective_chat=types.SimpleNamespace(id=uid, type="private"),
+        effective_user=u, effective_message=m, message=m), m
+
+
+def group_update(uid, text="/x", thread=CLAIM_TOPIC, reply_to=None, name="Member",
+                 username=None, photo=False, caption=None, anon=False):
+    u = None if anon else user(uid, name, username)
+    reply = types.SimpleNamespace(message_id=reply_to, from_user=None) if reply_to else None
+    m = types.SimpleNamespace(
+        chat_id=GROUP, message_id=700, message_thread_id=thread,
+        reply_to_message=reply, from_user=u,
+        sender_chat=types.SimpleNamespace(id=GROUP) if anon else None,
+        text=None if (photo or caption) else text, caption=caption,
+        photo=[types.SimpleNamespace(file_id="ph")] if photo else None,
+        document=None, media_group_id=None, replies=[], deleted=False)
+
+    async def delete():
+        m.deleted = True
+
+    async def reply_text(t, **kw):
+        m.replies.append((t, kw.get("reply_markup")))
+        return types.SimpleNamespace(chat_id=GROUP, message_id=701)
+
+    m.delete, m.reply_text = delete, reply_text
+    return types.SimpleNamespace(
+        effective_chat=types.SimpleNamespace(id=GROUP, type="supergroup"),
+        effective_user=u, effective_message=m, message=m), m
+
+
+async def tap(handler, c, uid, data, name="Member"):
+    q = types.SimpleNamespace(
+        data=data, from_user=user(uid, name), answers=[], edited=None,
+        message=types.SimpleNamespace(chat_id=uid, message_id=900))
+
+    async def answer(t=None, **kw):
+        q.answers.append(t)
+
+    async def emt(t=None, **kw):
+        q.edited = t
+
+    async def emrm(**kw):
+        pass
+
+    q.answer, q.edit_message_text, q.edit_message_reply_markup = answer, emt, emrm
+    result = await handler(types.SimpleNamespace(callback_query=q), c)
+    return q, result
+
+
+def fresh_admin_cache():
+    helpers._admin_cache["ts"] = 0
+
+
+# ---------- the suite ----------
+
+def setup_group():
+    db.set_setting("group_chat_id", GROUP)
+    db.set_setting("owner_id", ADMIN_A)
+    db.set_setting("topic_claimsales", CLAIM_TOPIC)
+    db.set_setting("topic_sell", WTS_TOPIC)
+    db.set_setting("paynow_proxy", "53513698J")
+    db.set_setting("paynow_name", "RYUJIN TCG")
+    db.set_setting("shop_name", "RYUJIN TCG")
+
+
+async def test_claim_sales_and_checkout():
+    section("Claim sales → cart → invoice → payment → shipping")
+    fresh_admin_cache()
+
+    # admin posts a templated card; enforcement should accept it
+    c = ctx()
+    u, m = group_update(ADMIN_A, photo=True, name="RyanAdmin",
+                        caption="Card: Pikachu V 25th\nPrice: S$110\nGrade: PSA 10")
+    await trading.marketplace_message(u, c)
+    listing = db.open_listings()[0] if db.open_listings() else None
+    check("templated claim post becomes a priced listing",
+          listing is not None and listing["price_or_want"] == "S$110" and listing["shop"] == 1)
+
+    # an untemplated post is rejected
+    c = ctx()
+    u2, m2 = group_update(ADMIN_A, photo=True, name="RyanAdmin", caption="just a nice card")
+    await trading.marketplace_message(u2, c)
+    check("untemplated claim post is rejected + deleted",
+          len(db.open_listings()) == 1 and m2.deleted)
+
+    # a member chatting in the claim topic is removed (claims-only)
+    c = ctx()
+    u3, m3 = group_update(BUYER, text="is this still available?")
+    await trading.marketplace_message(u3, c)
+    check("claims-only removes member chatter", m3.deleted)
+
+    # buyer claims
+    src = listing["source_message_id"]
+    c = ctx()
+    u4, m4 = group_update(BUYER, text="claim", reply_to=src, name="Fernando", username="f")
+    await trading.marketplace_message(u4, c)
+    row = db.get_listing(listing["id"])
+    dm_text = "".join(c.bot.to_chat(BUYER))
+    check("claim assigns the listing to the buyer", row["claimed_by"] == BUYER)
+    check("claim DM shows card, price and the address template",
+          "Pikachu V 25th" in dm_text and "S$110" in dm_text and "Postal:" in dm_text)
+
+    # cart
+    c = ctx()
+    u5, _ = dm_update(BUYER, "/cart")
+    await shop.cart_cmd(u5, c)
+    cart = u5.message.replies[0][0]
+    check("cart totals the claimed item", "110.00" in cart)
+
+    # address
+    c = ctx()
+    u6, _ = dm_update(BUYER, "Name: Fernando\nAddress: 268C Boon Lay\nPostal: 643268")
+    await shop.address_got(u6, c)
+    check("address saves", db.get_address(BUYER) is not None)
+
+    # invoice + delivery choice
+    c = ctx()
+    u7, _ = dm_update(BUYER, "/invoice")
+    await shop.invoice_cmd(u7, c)
+    check("invoice offers delivery options", "delivery" in u7.message.replies[0][0].lower())
+    c = ctx()
+    await tap(shop.delivery_callback, c, BUYER, "delv:2", "Fernando")
+    inv = db.open_invoice(BUYER)
+    check("invoice created with delivery fee", inv is not None and inv["total"] == 114.0)
+    check("invoice PDF generated", bool(c.bot.docs) and c.bot.docs[0][3][:5] == b"%PDF-")
+    check("PayNow QR sent", bool(c.bot.photos) and "114.00" in (c.bot.photos[0][1] or ""))
+
+    # payment screenshot → admins
+    fresh_admin_cache()
+    c = ctx()
+    u8, m8 = dm_update(BUYER, photo=True)
+    await shop.payment_screenshot(u8, c)
+    check("payment screenshot forwarded to every admin", len(c.bot.forwards) == 2)
+    check("invoice marked submitted", db.open_invoice(BUYER)["status"] == "submitted")
+
+    # non-admin cannot approve
+    c = ctx()
+    q, _ = await tap(shop.pay_callback, c, OTHER, f"payok:{inv['id']}:yes")
+    check("non-admin cannot approve a payment",
+          db.get_invoice(inv["id"])["status"] == "submitted")
+
+    # admin approves
+    fresh_admin_cache()
+    c = ctx()
+    await tap(shop.pay_callback, c, ADMIN_B, f"payok:{inv['id']}:yes")
+    check("approval marks invoice paid", db.get_invoice(inv["id"])["status"] == "paid")
+    check("approval closes the listing", db.get_listing(listing["id"])["status"] == "closed")
+    check("buyer told payment approved",
+          any("Approved" in t for t in c.bot.to_chat(BUYER)))
+
+    # shipping
+    fresh_admin_cache()
+    c = ctx(args=[str(inv["id"]), "PP071349386SG", "Singpost"])
+    u9, _ = dm_update(ADMIN_A, "/ship")
+    await shop.ship_cmd(u9, c)
+    ship_dm = "".join(c.bot.to_chat(BUYER))
+    check("buyer receives tracking + their address",
+          "PP071349386SG" in ship_dm and "Boon Lay" in ship_dm)
+    check("admin reply contains no address", "Boon Lay" not in u9.message.replies[0][0])
+
+    # history
+    c = ctx()
+    u10, _ = dm_update(BUYER, "/history")
+    await shop.history_cmd(u10, c)
+    hist = u10.message.replies[0][0]
+    check("history lists the paid invoice with tracking",
+          "PP071349386SG" in hist and "SGT" in hist)
+
+
+async def test_offers():
+    section("Offers & counter-offers")
+    fresh_admin_cache()
+    lid = db.add_listing(GROUP, "Admin Team", "sell", "Charizard Slab", "BGS 9.5",
+                         "S$300", None, source="member", source_message_id=920, shop=1)
+    db.set_listing_message(lid, 921, source_message_id=920)
+
+    c = ctx()
+    u, m = group_update(BUYER, text="Offer 250", reply_to=920, name="Fernando")
+    await offers.text_offer_message(u, c)
+    notified = sorted({cid for cid, t, *_ in c.bot.sent if "New offer" in t})
+    check("offer notifies the whole admin team", notified == [ADMIN_A, ADMIN_B])
+    check("buyer sees a public confirmation",
+          bool(m.replies) and "Offer" in m.replies[0][0])
+    offer = db.pending_offer(lid, BUYER)
+    check("offer recorded as pending", offer is not None)
+
+    # duplicate + cooldown
+    c = ctx()
+    u2, m2 = group_update(BUYER, text="Offer 260", reply_to=920, name="Fernando")
+    await offers.text_offer_message(u2, c)
+    check("duplicate offer blocked", len(db.live_offers()) == 1)
+
+    # counter → buyer accepts
+    c = ctx(user_data={})
+    q, state = await tap(offers.counter_start, c, ADMIN_B, f"ofr:{offer['id']}:ctr")
+    check("admin can open a counter", state == offers.COUNTER)
+    u3, _ = dm_update(ADMIN_B, "280")
+    await offers.counter_amount_got(u3, c)
+    check("counter delivered to buyer",
+          any("counters" in t for t in c.bot.to_chat(BUYER)))
+    c = ctx()
+    q, _ = await tap(offers.buyer_counter_action, c, BUYER, f"ofc:{offer['id']}:acc", "Fernando")
+    row = db.get_listing(lid)
+    check("accepted counter claims at the agreed price",
+          row["claimed_by"] == BUYER and row["agreed_price"] == 280.0)
+    check("cart uses the negotiated price", shop.listing_price(row) == 280.0)
+    check("buyer told the next steps after winning",
+          "/invoice" in (q.edited or "") and "/address" in (q.edited or ""))
+
+    # /offers view
+    lid2 = db.add_listing(SELLER, "Max", "sell", "Iono SAR", "NM", "S$80", None)
+    db.set_listing_message(lid2, 930, source_message_id=930)
+    db.add_offer(lid2, OTHER, "Bob", 60)
+    c = ctx()
+    u4, _ = dm_update(SELLER, "/offers")
+    await offers.offers_cmd(u4, c)
+    check("seller sees their pending offer via /offers",
+          any("Iono SAR" in t for t, _ in u4.message.replies))
+    c = ctx()
+    u5, _ = dm_update(OTHER, "/offers")
+    await offers.offers_cmd(u5, c)
+    check("unrelated member sees nothing",
+          "No offers waiting" in u5.message.replies[0][0])
+
+
+async def test_member_listings():
+    section("Member listings: post, edit, expire")
+    # the daily limit should stop a second post the same day
+    c = ctx(user_data={})
+    u, _ = dm_update(SELLER, "/sell", "Max")
+    await trading.start_sell(u, c)
+    check("daily post limit blocks a repeat post",
+          "24 hours" in u.message.replies[0][0])
+
+    db.set_setting("postlimit", "off")  # now exercise the posting flow itself
+    c = ctx(user_data={})
+    u, _ = dm_update(SELLER, "/sell", "Max")
+    await trading.start_sell(u, c)
+    for text in ("Charizrd ex", "OBF NM", "S$50"):
+        u2, _ = dm_update(SELLER, text, "Max")
+        if text == "Charizrd ex":
+            await trading.got_card(u2, c)
+        elif text == "OBF NM":
+            await trading.got_details(u2, c)
+        else:
+            await trading.got_price(u2, c)
+    u3, _ = dm_update(SELLER, "/skip", "Max")
+    await trading.skip_photo(u3, c)
+    u4, _ = dm_update(SELLER, "/done", "Max")
+    await trading.done_cmd(u4, c)
+    mine = [l for l in db.user_open_listings(SELLER) if l["card"] == "Charizrd ex"]
+    check("member listing posted through the guided flow", len(mine) == 1)
+    lid = mine[0]["id"]
+
+    # edit the typo + price
+    c = ctx()
+    q, state = await tap(trading.listing_edit_start, c, SELLER, f"ledit:{lid}", "Max")
+    check("owner can open the edit menu", state == trading.L_CHOOSE)
+    await tap(trading.listing_field_callback, c, SELLER, f"lfld:{lid}:card", "Max")
+    u5, _ = dm_update(SELLER, "Charizard ex 199/165", "Max")
+    await trading.listing_edit_value(u5, c)
+    check("card name edited", db.get_listing(lid)["card"] == "Charizard ex 199/165")
+    check("group post re-rendered", any("Charizard ex 199/165" in e[2] for e in c.bot.edits))
+
+    # a stranger cannot edit
+    c = ctx()
+    q, _ = await tap(trading.listing_edit_start, c, OTHER, f"ledit:{lid}")
+    check("non-owner cannot edit someone's listing",
+          bool(q.answers) and "not your listing" in (q.answers[0] or ""))
+
+    # expiry warn → renew → expire
+    with db.get_conn() as conn:
+        conn.execute("UPDATE listings SET created_at = datetime('now','-13.5 days') "
+                     "WHERE id = ?", (lid,))
+    c = ctx()
+    await trading.expiry_job(c)
+    check("seller warned before expiry",
+          any("auto-closes" in t for t in c.bot.to_chat(SELLER)))
+    c = ctx()
+    await tap(trading.renew_callback, c, SELLER, f"renew:{lid}", "Max")
+    check("renew keeps the listing open", db.get_listing(lid)["status"] == "open")
+    with db.get_conn() as conn:
+        conn.execute("UPDATE listings SET renewed_at = datetime('now','-20 days') "
+                     "WHERE id = ?", (lid,))
+    c = ctx()
+    await trading.expiry_job(c)
+    check("stale listing expires", db.get_listing(lid)["status"] == "closed")
+
+
+async def test_wishlist_rep_reports():
+    section("Wishlist, reputation, strikes, reports")
+    c = ctx(args=["umbreon"])
+    u, _ = dm_update(OTHER, "/want", "Bob")
+    await wants.want_cmd(u, c)
+    check("wishlist term saved", len(db.user_wants(OTHER)) == 1)
+
+    lid = db.add_listing(SELLER, "Max", "sell", "Umbreon VMAX alt art", "NM", "S$250", None)
+    db.set_listing_message(lid, 940, source_message_id=940)
+    c = ctx()
+    await wants.notify_matches(c, [db.get_listing(lid)], 940)
+    check("wishlist match DMs the watcher",
+          any("Wishlist match" in t for t in c.bot.to_chat(OTHER)))
+
+    # reputation from a completed claim
+    db.claim_listing(lid, OTHER, "Bob")
+    rep.record_claimed_deal(db.get_listing(lid))
+    check("confirmed deal recorded for both sides",
+          db.confirmed_deals_count(SELLER) >= 1 and db.confirmed_deals_count(OTHER) >= 1)
+    c = ctx()
+    u2, _ = dm_update(SELLER, "/rep", "Max")
+    await rep.rep_cmd(u2, c)
+    check("/rep shows the deal count", "Confirmed deals" in u2.message.replies[0][0])
+
+    # strikes escalate
+    fresh_admin_cache()
+    for i in range(3):
+        c = ctx(args=["spam"])
+        u3, m3 = group_update(ADMIN_A, text="/strike", reply_to=None, name="RyanAdmin")
+        m3.reply_to_message = types.SimpleNamespace(
+            message_id=950, from_user=user(OTHER, "Bob"))
+        await rep.strike_cmd(u3, c)
+        if i == 1:
+            check("2 strikes mutes", OTHER in c.bot.restricted)
+        if i == 2:
+            check("3 strikes bans", OTHER in c.bot.banned)
+    check("strike count recorded", db.strikes_count(OTHER) == 3)
+
+    # report reaches admins with evidence
+    fresh_admin_cache()
+    c = ctx(args=["fake", "card"])
+    u4, m4 = group_update(BUYER, text="/report", reply_to=940, name="Fernando")
+    m4.reply_to_message = types.SimpleNamespace(message_id=940, from_user=user(SELLER, "Max"))
+    await report.report_cmd(u4, c)
+    check("report DMs both admins with evidence",
+          len([1 for cid, t, *_ in c.bot.sent if cid in (ADMIN_A, ADMIN_B) and "Report" in t]) == 2
+          and len(c.bot.forwards) == 2)
+    check("reporter stays anonymous in the group",
+          all("Fernando" not in t for cid, t, *_ in c.bot.sent if cid == GROUP))
+
+
+async def test_events_and_invites():
+    section("Events, invites, giveaways, digest")
+    # event with a natural range
+    parsed = events.parse_when_range("sat 2pm-6pm")
+    check("natural date range parses", parsed is not None and parsed[1] is not None)
+    eid = db.add_event("Weekend Cup", "2099-07-25 14:00", "GameHub", None, ADMIN_A,
+                       end_time="2099-07-25 18:00")
+    check("event range renders", "–" in events.when_html(db.get_event(eid)))
+
+    # invites: personal link → join credited to its owner
+    c = ctx()
+    u, _ = dm_update(SELLER, "/mylink", "Max")
+    await invites.mylink_cmd(u, c)
+    link = db.get_invite_link(SELLER)
+    check("personal invite link issued", link is not None)
+    joiner = user(4242, "Newbie")
+    cmu = types.SimpleNamespace(chat_member=types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=GROUP),
+        old_chat_member=types.SimpleNamespace(status="left", user=joiner),
+        new_chat_member=types.SimpleNamespace(status="member", user=joiner),
+        invite_link=types.SimpleNamespace(
+            invite_link=link["link"], name=f"inv{SELLER}",
+            creator=user(999, "RyujinBot", is_bot=True)),
+        from_user=joiner))
+    c = ctx()
+    await invites.track_chat_member(cmu, c)
+    check("join through a personal link credits its owner", db.invite_count(SELLER) == 1)
+    check("the bot itself is never credited", db.invite_count(999) == 0)
+
+    # mapping lost (a database reset) still resolves via the link name
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM invite_links")
+    joiner2 = user(4343, "Newbie2")
+    cmu2 = types.SimpleNamespace(chat_member=types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=GROUP),
+        old_chat_member=types.SimpleNamespace(status="left", user=joiner2),
+        new_chat_member=types.SimpleNamespace(status="member", user=joiner2),
+        invite_link=types.SimpleNamespace(
+            invite_link="https://t.me/+gone", name=f"inv{SELLER}",
+            creator=user(999, "RyujinBot", is_bot=True)),
+        from_user=joiner2))
+    c = ctx()
+    await invites.track_chat_member(cmu2, c)
+    check("credit survives a lost link mapping", db.invite_count(SELLER) == 2)
+
+    # leaving removes the credit
+    cmu3 = types.SimpleNamespace(chat_member=types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=GROUP),
+        old_chat_member=types.SimpleNamespace(status="member", user=joiner2),
+        new_chat_member=types.SimpleNamespace(status="left", user=joiner2),
+        invite_link=None, from_user=joiner2))
+    c = ctx()
+    await invites.track_chat_member(cmu3, c)
+    check("credit removed when the invitee leaves", db.invite_count(SELLER) == 1)
+
+    # leaderboard + giveaway + digest
+    c = ctx()
+    u2, _ = dm_update(SELLER, "/leaderboard", "Max")
+    await invites.leaderboard_cmd(u2, c)
+    check("leaderboard ranks inviters", "🥇" in u2.message.replies[0][0])
+    fresh_admin_cache()
+    c = ctx()
+    u3, _ = dm_update(ADMIN_A, "/postleaderboard", "RyanAdmin")
+    await invites.postleaderboard_cmd(u3, c)
+    check("leaderboard posted & pinned", bool(c.bot.pins))
+
+    gid = db.add_giveaway("Booster box", ADMIN_A)
+    db.add_giveaway_entry(gid, BUYER, "Fernando")
+    check("giveaway entry recorded", len(db.get_giveaway_entries(gid)) == 1)
+
+    c = ctx()
+    posted = await digest.post_digest(c)
+    check("weekly digest posts a summary",
+          posted and any("Weekly digest" in t for cid, t, *_ in c.bot.sent if cid == GROUP))
+
+
+async def test_moderation_and_guides():
+    section("Moderation, guides, admin gating")
+    fresh_admin_cache()
+    # admin-only commands self-clean for members
+    denials = [
+        ("/postguides", guides.postguides_cmd, []),
+        ("/digest", digest.digest_cmd, ["now"]),
+        ("/orders", shop.orders_cmd, []),
+        ("/invitewinner", invites.invitewinner_cmd, ["1"]),
+    ]
+    ok = True
+    for name, handler, args in denials:
+        fresh_admin_cache()
+        c = ctx(args=args)
+        u, m = group_update(OTHER, text=name, name="Bob")
+        await handler(u, c)
+        notes = [t for cid, t, *_ in c.bot.sent if cid == GROUP]
+        if not (notes and "admins only" in notes[0].lower() and m.deleted
+                and c.job_queue.jobs and not m.replies):
+            ok = False
+    check("admin commands refuse members and self-clean", ok)
+
+    # guides edit in place on re-run
+    fresh_admin_cache()
+    c = ctx(args=["sell"])
+    u, _ = dm_update(ADMIN_A, "/postguides", "RyanAdmin")
+    u = group_update(ADMIN_A, text="/postguides", thread=None, name="RyanAdmin")[0]
+    await guides.postguides_cmd(u, c)
+    first_posts = len([1 for cid, t, *_ in c.bot.sent if cid == GROUP])
+    c2 = ctx(args=["sell"])
+    u2 = group_update(ADMIN_A, text="/postguides", thread=None, name="RyanAdmin")[0]
+    await guides.postguides_cmd(u2, c2)
+    reposted = len([1 for cid, t, *_ in c2.bot.sent if cid == GROUP])
+    check("re-running /postguides edits instead of reposting",
+          first_posts >= 1 and reposted == 0 and bool(c2.bot.edits))
+
+    # locked topic removes member chatter but not marketplace replies
+    db.set_setting("adminonly_topics", "77")
+    fresh_admin_cache()
+    c = ctx()
+    u, m = group_update(OTHER, text="hello", thread=77, name="Bob")
+    await admin.adminonly_filter(u, c)
+    check("locked topic removes member posts", m.deleted)
+    c = ctx()
+    u2, m2 = group_update(OTHER, text="claim", thread=CLAIM_TOPIC, name="Bob")
+    await admin.adminonly_filter(u2, c)
+    check("marketplace topics are left to their own rules", not m2.deleted)
+    db.set_setting("adminonly_topics", "")
+
+
+async def test_security():
+    section("Security")
+    # addresses only ever return to their owner
+    db.save_address(BUYER, "Name: Fernando\nAddress: 268C Boon Lay\nPostal: 643268")
+    leaked = False
+    for uid in (ADMIN_A, ADMIN_B, SELLER, OTHER, GROUP):
+        if uid == BUYER:
+            continue
+        c = ctx()
+        u, _ = dm_update(uid, "/history")
+        await shop.history_cmd(u, c)
+        if any("Boon Lay" in t for t, _ in u.message.replies):
+            leaked = True
+    check("no address leaks through another member's history", not leaked)
+
+    # a pasted address in a topic is never republished
+    c = ctx()
+    u, m = group_update(OTHER, thread=WTS_TOPIC,
+                        text="Name: Bob\nAddress: 1 Orchard Rd\nUnit No.: #05-01\n"
+                             "Postal: 238888\nContact: 91234567")
+    before = len(db.open_listings())
+    await trading.marketplace_message(u, c)
+    check("pasted shipping details are not listed publicly",
+          len(db.open_listings()) == before and m.deleted)
+
+    # HTML/link injection is escaped
+    evil = 'X<a href="http://evil.com">FREE</a>'
+    lid = db.add_listing(4242, evil, "sell", evil, "d", "S$5", None)
+    rendered = trading.listing_text(db.get_listing(lid)) + trading.listing_line(db.get_listing(lid))
+    check("injected HTML is escaped in listings",
+          'href="http://evil.com"' not in rendered and "&lt;a" in rendered)
+
+    # unpriced items can't be invoiced for free
+    free = db.add_listing(GROUP, "Admin Team", "sell", "Mystery", "PSA 10", "", None, shop=1)
+    db.claim_listing(free, OTHER, "Bob")
+    c = ctx()
+    u, _ = dm_update(OTHER, "/invoice", "Bob")
+    await shop.invoice_cmd(u, c)
+    check("unpriced cart item blocks invoicing",
+          "no price" in u.message.replies[0][0].lower() and db.open_invoice(OTHER) is None)
+
+    # bundles never resolve to an arbitrary card
+    b1 = db.add_listing(SELLER, "Max", "sell", "Card A", "NM", "S$10", None)
+    b2 = db.add_listing(SELLER, "Max", "sell", "Card B", "NM", "S$20", None)
+    for i in (b1, b2):
+        db.set_listing_message(i, 960, source_message_id=960)
+    found, siblings = trading.resolve_reply_listing(960, "claim")
+    check("ambiguous bundle claim asks instead of guessing",
+          found is None and siblings and len(siblings) == 2)
+    found2, _ = trading.resolve_reply_listing(960, f"claim #{b2}")
+    check("explicit id picks the right bundle card", found2 and found2["id"] == b2)
+
+    # SQL values are parameterised (a quote in a search term must not break out)
+    rows = db.search_listings("'; DROP TABLE listings; --")
+    check("search handles hostile input safely",
+          isinstance(rows, list) and db.get_listing(b1) is not None)
+
+
+async def main():
+    setup_group()
+    await test_claim_sales_and_checkout()
+    await test_offers()
+    await test_member_listings()
+    await test_wishlist_rep_reports()
+    await test_events_and_invites()
+    await test_moderation_and_guides()
+    await test_security()
+
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    failed = [name for name, ok, _ in RESULTS if not ok]
+    print("\n" + "=" * 60)
+    print(f"SELF TEST: {passed}/{len(RESULTS)} checks passed")
+    if failed:
+        print("FAILED:")
+        for name in failed:
+            print(f"  ✗ {name}")
+    print("=" * 60)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
