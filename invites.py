@@ -50,6 +50,8 @@ GONE_STATUSES = ("left", "kicked")
 # even if the link→owner table is lost (e.g. a database reset)
 LINK_NAME_RE = re.compile(r"^inv(\d+)$")
 
+LINK_ROTATE_COOLDOWN_SECONDS = 10 * 60  # between /mylink new rotations
+
 
 def link_owner_id(invite_link) -> int | None:
     """Who a bot-created personal link belongs to: the stored mapping first,
@@ -162,6 +164,18 @@ async def mylink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     wants_new = bool(context.args) and context.args[0].lower() in ("new", "reset")
     existing = db.get_invite_link(user.id)
+    if wants_new and existing is not None:
+        # rotating is legitimate, but each rotation creates a real invite link
+        # on the group — don't let one member mint them in a loop
+        age = db.seconds_since_link_created(user.id)
+        if age is not None and age < LINK_ROTATE_COOLDOWN_SECONDS:
+            wait = int((LINK_ROTATE_COOLDOWN_SECONDS - age) / 60) + 1
+            await update.message.reply_text(
+                f"⏳ You just refreshed your link. You can get a new one in about "
+                f"{wait} minute(s) — here's your current one:\n\n{esc(existing['link'])}",
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+            )
+            return
     if existing is not None and not wants_new:
         link = existing["link"]
     else:
@@ -352,8 +366,8 @@ async def creditinvite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # synthetic negative ids keep the one-credit-per-person key intact while
     # marking these as manually granted rather than tracked joins
     added = 0
-    for _ in range(count):
-        marker = -abs(int(time.time() * 1000) + added)
+    for i in range(count):
+        marker = -abs(int(time.time() * 1000) * 100 + i)
         if db.add_invite(marker, "manual credit", inviter.id, name):
             added += 1
     total = db.invite_count(inviter.id, season_start())

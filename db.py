@@ -194,6 +194,10 @@ def init_db():
         if "end_time" not in event_cols:
             conn.execute("ALTER TABLE events ADD COLUMN end_time TEXT")
 
+        invoice_cols = [r["name"] for r in conn.execute("PRAGMA table_info(invoices)")]
+        if "submitted_at" not in invoice_cols:  # throttles payment-proof re-sends
+            conn.execute("ALTER TABLE invoices ADD COLUMN submitted_at TEXT")
+
 
 # ---------- settings ----------
 
@@ -291,9 +295,12 @@ def claim_listing(listing_id: int, user_id: int, user_name: str) -> bool:
 
 
 def reopen_listing(listing_id: int) -> bool:
+    """Puts a listing back on sale. The negotiated price is cleared with the
+    claim — it belonged to that buyer's offer, not to the card."""
     with get_conn() as conn:
         cur = conn.execute(
-            "UPDATE listings SET status = 'open', claimed_by = NULL, claimed_by_name = NULL "
+            "UPDATE listings SET status = 'open', claimed_by = NULL, "
+            "claimed_by_name = NULL, agreed_price = NULL "
             "WHERE id = ? AND status IN ('claimed', 'closed')",
             (listing_id,),
         )
@@ -418,6 +425,16 @@ def get_invite_link(user_id: int):
         return conn.execute(
             "SELECT * FROM invite_links WHERE user_id = ?", (user_id,)
         ).fetchone()
+
+
+def seconds_since_link_created(user_id: int) -> float | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT (julianday('now') - julianday(created_at)) * 86400 AS elapsed "
+            "FROM invite_links WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return row["elapsed"] if row and row["elapsed"] is not None else None
 
 
 def invite_link_owner(link: str):
@@ -631,6 +648,24 @@ def set_invoice_status(invoice_id: int, status: str, only_from=("unpaid", "submi
             (status, invoice_id, *only_from),
         )
         return cur.rowcount > 0
+
+
+def seconds_since_submitted(invoice_id: int) -> float | None:
+    """How long ago the buyer last sent a payment screenshot for this invoice."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT (julianday('now') - julianday(submitted_at)) * 86400 AS elapsed "
+            "FROM invoices WHERE id = ?",
+            (invoice_id,),
+        ).fetchone()
+    return row["elapsed"] if row and row["elapsed"] is not None else None
+
+
+def touch_invoice_submitted(invoice_id: int):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE invoices SET submitted_at = datetime('now') WHERE id = ?", (invoice_id,)
+        )
 
 
 def set_invoice_tracking(invoice_id: int, tracking: str, carrier: str):

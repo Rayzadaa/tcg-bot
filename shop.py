@@ -51,6 +51,8 @@ ADDRESS = 0  # conversation state
 
 DELIVERY_DEFAULT = "Meetup:0|Normal Mail:2|Tracked Mailing:4"
 
+RESUBMIT_COOLDOWN_SECONDS = 5 * 60  # between payment-proof notifications to admins
+
 # stored beside the database so it survives redeploys on a mounted volume
 LOGO_PATH = Path(db.DB_PATH).parent / "invoice_logo.png"
 
@@ -418,7 +420,17 @@ async def payment_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
     invoice = db.open_invoice(user.id)
     if invoice is None:
         return  # a random photo, not a payment
+    # a re-send is fine (a wrong screenshot happens), but it must not let one
+    # buyer flood every admin's DM
+    elapsed = db.seconds_since_submitted(invoice["id"])
+    if elapsed is not None and elapsed < RESUBMIT_COOLDOWN_SECONDS:
+        await update.message.reply_text(
+            f"✅ Already with the admins — invoice {invoice_no(invoice['id'])} is "
+            f"waiting for approval. I'll DM you the moment it's approved."
+        )
+        return
     db.set_invoice_status(invoice["id"], "submitted", only_from=("unpaid", "submitted"))
+    db.touch_invoice_submitted(invoice["id"])
     await update.message.reply_text("✅ Screenshot received and sent for approval!")
 
     ref = invoice_no(invoice["id"])

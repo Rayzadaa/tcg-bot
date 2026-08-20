@@ -696,6 +696,63 @@ async def test_security():
     check("search handles hostile input safely",
           isinstance(rows, list) and db.get_listing(b1) is not None)
 
+    # a member's card posted in the claim topic must not be billed to the shop
+    db.set_setting("claimsonly", "off")
+    fresh_admin_cache()
+    c = ctx()
+    u, _ = group_update(SELLER, photo=True, name="Max",
+                        caption="Card: Member Own Card\nPrice: S$400\nGrade: PSA 9")
+    await trading.marketplace_message(u, c)
+    member_card = [l for l in db.open_listings() if l["card"] == "Member Own Card"]
+    if member_card:
+        db.claim_listing(member_card[0]["id"], BUYER, "Fernando")
+    check("a member's claim-topic card is not sold through the shop",
+          bool(member_card) and member_card[0]["shop"] == 0
+          and member_card[0]["id"] not in [x["id"] for x in db.unpaid_claims(BUYER)])
+    fresh_admin_cache()
+    c = ctx()
+    u, _ = group_update(ADMIN_A, photo=True, name="RyanAdmin",
+                        caption="Card: Shop Own Card\nPrice: S$120\nGrade: PSA 10")
+    await trading.marketplace_message(u, c)
+    shop_card = [l for l in db.open_listings() if l["card"] == "Shop Own Card"]
+    check("an admin's claim-topic card still uses the shop checkout",
+          bool(shop_card) and shop_card[0]["shop"] == 1)
+    db.set_setting("claimsonly", "on")
+
+    # a negotiated price belongs to that buyer, not to the card
+    reopened = db.add_listing(GROUP, "Admin Team", "sell", "Reopen Slab", "PSA 10",
+                              "S$300", None, shop=1)
+    db.claim_listing(reopened, BUYER, "Fernando")
+    db.set_agreed_price(reopened, 120.0)
+    db.reopen_listing(reopened)
+    db.claim_listing(reopened, OTHER, "Bob")
+    check("reopening clears the previous buyer's negotiated price",
+          shop.listing_price(db.get_listing(reopened)) == 300.0)
+
+    # one buyer cannot flood every admin by resending payment proof
+    paid = db.add_listing(GROUP, "Admin Team", "sell", "Spam Test", "NM", "S$50",
+                          None, shop=1)
+    db.claim_listing(paid, OTHER, "Bob")
+    db.add_invoice(OTHER, "Bob", str(paid), 50.0, "Meetup", 0.0, 50.0)
+    fresh_admin_cache()
+    c = ctx()
+    for _ in range(6):
+        u, _ = dm_update(OTHER, photo=True, name="Bob")
+        await shop.payment_screenshot(u, c)
+    check("repeat payment screenshots don't spam admins", len(c.bot.forwards) == 2)
+
+    # rotating a personal invite link is rate limited
+    c = ctx()
+    u, _ = dm_update(ADMIN_B, "/mylink", "AdminB")
+    await invites.mylink_cmd(u, c)
+    before = db.get_invite_link(ADMIN_B)["link"]
+    for _ in range(8):
+        c2 = ctx(args=["new"])
+        u2, _ = dm_update(ADMIN_B, "/mylink new", "AdminB")
+        await invites.mylink_cmd(u2, c2)
+    check("personal invite links can't be minted in a loop",
+          db.get_invite_link(ADMIN_B)["link"] == before)
+
 
 async def main():
     setup_group()
