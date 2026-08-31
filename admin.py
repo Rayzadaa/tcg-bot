@@ -59,7 +59,10 @@ async def setup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     db.set_setting("group_chat_id", chat.id)
-    db.set_setting("owner_id", update.effective_user.id)
+    # the owner is only a bootstrap fallback, so it's set once — re-running
+    # /setup must not let a passing admin quietly claim it
+    if not db.get_setting("owner_id"):
+        db.set_setting("owner_id", update.effective_user.id)
     await update.message.reply_text(
         "✅ This group is now linked!\n\n"
         "Members can message me privately to use /sell and /trade.\n"

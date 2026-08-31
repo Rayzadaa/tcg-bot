@@ -741,6 +741,31 @@ async def test_security():
         await shop.payment_screenshot(u, c)
     check("repeat payment screenshots don't spam admins", len(c.bot.forwards) == 2)
 
+    # admin rights follow Telegram's list, not a stored owner who has left
+    real_admins = FakeBot(admins=(ADMIN_B,))          # ADMIN_A (the owner) demoted
+    fresh_admin_cache()
+    demoted = await helpers.is_group_admin(ctx(real_admins), ADMIN_A)
+    fresh_admin_cache()
+    current = await helpers.is_group_admin(ctx(real_admins), ADMIN_B)
+    check("a demoted owner loses admin rights", demoted is False and current is True)
+
+    class BrokenBot(FakeBot):
+        async def get_chat_administrators(self, chat_id):
+            raise RuntimeError("Bad Gateway")
+
+    helpers._admin_cache["ts"] = 0
+    helpers._admin_cache["ids"] = frozenset({ADMIN_B})
+    survived = await helpers.is_group_admin(ctx(BrokenBot()), ADMIN_B)
+    check("a Telegram outage doesn't break admin checks", survived is True)
+    fresh_admin_cache()
+
+    # claims are atomic — only one buyer can win the same card
+    hot = db.add_listing(GROUP, "Admin Team", "sell", "Hot Slab", "PSA 10", "S$500",
+                         None, shop=1)
+    winners = [uid for uid in (2001, 2002, 2003)
+               if db.claim_listing(hot, uid, f"U{uid}")]
+    check("only one buyer can claim the same card", len(winners) == 1)
+
     # rotating a personal invite link is rate limited
     c = ctx()
     u, _ = dm_update(ADMIN_B, "/mylink", "AdminB")

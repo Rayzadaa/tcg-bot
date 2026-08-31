@@ -65,17 +65,26 @@ async def get_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> frozenset:
     if group_id is None:
         return frozenset()
     if time.time() - _admin_cache["ts"] > ADMIN_CACHE_SECONDS:
-        admins = await context.bot.get_chat_administrators(group_id)
+        try:
+            admins = await context.bot.get_chat_administrators(group_id)
+        except Exception:
+            # a transient Telegram error must not break every admin check —
+            # keep serving the last known list until the next refresh
+            return _admin_cache["ids"]
         _admin_cache["ids"] = frozenset(a.user.id for a in admins if not a.user.is_bot)
         _admin_cache["ts"] = time.time()
     return _admin_cache["ids"]
 
 
 async def is_group_admin(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+    """Telegram's admin list is the source of truth. The stored owner is only a
+    bootstrap fallback for when that list can't be read (before the bot is an
+    admin) — otherwise leaving or being demoted would never remove their rights."""
+    admins = await get_admin_ids(context)
+    if admins:
+        return user_id in admins
     owner = db.get_setting("owner_id")
-    if owner and int(owner) == user_id:
-        return True
-    return user_id in await get_admin_ids(context)
+    return bool(owner) and int(owner) == user_id
 
 
 async def require_setup(update: Update) -> int | None:
