@@ -13,6 +13,7 @@ Admins:
   /setdelivery Meetup:0 | Normal Mail:2 | Tracked Mailing:4 — delivery options
   /setshop <name>   — the name printed on invoices
   /orders           — recent invoices and their status
+  /invoicepdf <id>  — a paid order's full invoice + shipping address (DM)
   /ship <invoice id> <tracking> [carrier] — mark shipped, buyer gets a DM
 """
 import io
@@ -596,9 +597,88 @@ async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await dm_or_redirect(
         update, context,
         "📋 <b>Recent invoices</b>\n" + "\n".join(lines) +
-        "\n\n/ship &lt;invoice id&gt; &lt;tracking&gt; [carrier] to mark one shipped.",
+        "\n\n/invoicepdf &lt;id&gt; — full invoice + shipping address (paid orders)\n"
+        "/ship &lt;id&gt; &lt;tracking&gt; [carrier] — mark one shipped.",
         parse_mode=ParseMode.HTML,
     )
+
+
+def invoice_items(invoice):
+    """The listings an invoice covers, skipping any that were since deleted."""
+    items = []
+    for lid in (invoice["listing_ids"] or "").split(","):
+        if lid.strip().isdigit():
+            listing = db.get_listing(int(lid))
+            if listing is not None:
+                items.append(listing)
+    return items
+
+
+async def invoicepdf_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admins: pull a paid order's invoice PDF, including the shipping address."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Invoice documents")
+        return
+    args = context.args or []
+    if not args or not args[0].lstrip("RJ-rj").isdigit():
+        await dm_or_redirect(
+            update, context,
+            "Usage: /invoicepdf 4\nSends you the full invoice for a <b>paid</b> order — "
+            "items, totals and the buyer's shipping address, so you can post it.\n"
+            "See /orders for the list.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    inv_id = int(args[0].lstrip("RJ-rj"))
+    invoice = db.get_invoice(inv_id)
+    if invoice is None:
+        await dm_or_redirect(update, context, f"No invoice #{inv_id}.")
+        return
+    if invoice["status"] != "paid":
+        await dm_or_redirect(
+            update, context,
+            f"🧾 {invoice_no(inv_id)} is <b>{invoice['status']}</b>, not paid yet — "
+            f"invoice documents are only available once payment is approved.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    items = invoice_items(invoice)
+    address = db.get_address(invoice["user_id"])
+    try:
+        pdf = build_invoice_pdf(invoice, items, address,
+                                db.get_setting("shop_name", "RYUJIN TCG"))
+    except Exception:
+        await dm_or_redirect(update, context, "⚠️ I couldn't rebuild that invoice.")
+        return
+
+    posted = "already shipped" if invoice["tracking"] else "not shipped yet"
+    caption = (
+        f"🧾 {invoice_no(inv_id)} — {esc(invoice['user_name'])}\n"
+        f"💵 ${invoice['total']:.2f} · 📦 {esc(invoice['delivery'])} · {posted}"
+        + ("" if address else "\n⚠️ This buyer hasn't saved an address yet.")
+    )
+    # the PDF carries the buyer's address, so it only ever goes to the admin's DM
+    try:
+        await context.bot.send_document(
+            update.effective_user.id, document=pdf,
+            filename=f"{invoice_no(inv_id)}.pdf", caption=caption,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        await dm_or_redirect(
+            update, context,
+            f"⚠️ I couldn't DM you the invoice — tap @{context.bot.username}, press "
+            f"<b>Start</b>, then try again.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if update.effective_chat.type != "private":
+        await group_cleanup_note(
+            update, context,
+            f"🧾 {mention(update.effective_user.id, display_name(update.effective_user))} "
+            f"— sent {invoice_no(inv_id)} to your DM.",
+        )
 
 
 async def ship_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -771,6 +851,7 @@ def register(application):
     application.add_handler(CommandHandler("history", history_cmd))
     application.add_handler(CommandHandler("orders", orders_cmd))
     application.add_handler(CommandHandler("ship", ship_cmd))
+    application.add_handler(CommandHandler("invoicepdf", invoicepdf_cmd))
     application.add_handler(CommandHandler("setpaynow", setpaynow_cmd))
     application.add_handler(CommandHandler("setdelivery", setdelivery_cmd))
     application.add_handler(CommandHandler("setshop", setshop_cmd))

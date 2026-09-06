@@ -741,6 +741,36 @@ async def test_security():
         await shop.payment_screenshot(u, c)
     check("repeat payment screenshots don't spam admins", len(c.bot.forwards) == 2)
 
+    # the invoice PDF carries the buyer's address, so it is admin-only, paid-only,
+    # and never delivered anywhere but the requesting admin's DM
+    pdf_listing = db.add_listing(GROUP, "Admin Team", "sell", "Invoice Card", "NM",
+                                 "S$60", None, shop=1)
+    db.claim_listing(pdf_listing, BUYER, "Fernando")
+    pdf_inv = db.add_invoice(BUYER, "Fernando", str(pdf_listing), 60.0, "Meetup",
+                             0.0, 60.0)
+    db.save_address(BUYER, "Name: Fernando\nAddress: 268C Boon Lay\nPostal: 643268")
+    fresh_admin_cache()
+    c = ctx(args=[str(pdf_inv)])
+    u, _ = dm_update(ADMIN_A, "/invoicepdf", "RyanAdmin")
+    await shop.invoicepdf_cmd(u, c)
+    check("an unpaid order's invoice is not released", not c.bot.docs)
+
+    db.set_invoice_status(pdf_inv, "paid", only_from=("unpaid", "submitted"))
+    fresh_admin_cache()
+    c = ctx(args=[str(pdf_inv)])
+    u, _ = group_update(ADMIN_A, text="/invoicepdf", name="RyanAdmin")
+    await shop.invoicepdf_cmd(u, c)
+    sent_to_admin = bool(c.bot.docs) and c.bot.docs[0][0] == ADMIN_A
+    no_public_address = all("Boon Lay" not in t for _, t, *_ in c.bot.sent)
+    check("a paid invoice reaches the admin's DM, never the group",
+          sent_to_admin and no_public_address)
+
+    fresh_admin_cache()
+    c = ctx(args=[str(pdf_inv)])
+    u, _ = dm_update(OTHER, "/invoicepdf", "Bob")
+    await shop.invoicepdf_cmd(u, c)
+    check("a member can't pull an invoice document", not c.bot.docs)
+
     # Japanese card names and non-Latin buyer names must survive onto the invoice
     jp_card = db.add_listing(GROUP, "Admin Team", "sell", "ピカチュウV 25th", "PSA 10",
                              "S$110", None, shop=1)

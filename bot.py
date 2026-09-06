@@ -104,6 +104,7 @@ ADMIN_HELP = """
 /postleaderboard — post/refresh the pinned leaderboard in the invites topic
 /resetinvites — start a new invite-contest season
 /orders — recent invoices &amp; payment status
+/invoicepdf &lt;id&gt; — a paid order's invoice + shipping address (sent to your DM)
 /ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM
 /setpaynow &lt;UEN|mobile&gt; &lt;name&gt; — PayNow QR on invoices
 /setdelivery Meetup:0 | Mail:2 — delivery options &amp; fees
