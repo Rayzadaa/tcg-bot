@@ -208,6 +208,25 @@ def paynow_qr_png(payload: str) -> bytes:
 
 # ---------- PDF invoice ----------
 
+# The built-in PDF fonts are Latin-1 only, which turns Japanese card names and
+# non-Latin buyer names into "?". Embed a Unicode face when the system has one.
+UNICODE_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",  # no CJK, but full Latin
+)
+
+
+def unicode_font_path() -> str | None:
+    for path in UNICODE_FONT_CANDIDATES:
+        if Path(path).exists():
+            return path
+    return None
+
+
 def _latin(s: str) -> str:
     return (s or "").encode("latin-1", "replace").decode("latin-1")
 
@@ -226,40 +245,53 @@ def build_invoice_pdf(invoice, items, address_text: str | None, shop_name: str) 
         except Exception:
             pass  # unreadable image shouldn't stop the invoice
 
-    pdf.set_font("Helvetica", "B", 20)
-    pdf.cell(0, 12, _latin(shop_name), new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "", 11)
+    # a Unicode face keeps Japanese card names and non-Latin buyer names intact;
+    # without one we fall back to the Latin-1 built-in as before
+    font_path = unicode_font_path()
+    family, txt = "Helvetica", _latin
+    if font_path:
+        try:
+            pdf.add_font("shopuni", "", font_path)
+            pdf.add_font("shopuni", "B", font_path)
+            pdf.add_font("shopuni", "I", font_path)
+            family, txt = "shopuni", (lambda s: s or "")
+        except Exception:
+            family, txt = "Helvetica", _latin  # unusable font file; degrade quietly
+
+    pdf.set_font(family, "B", 20)
+    pdf.cell(0, 12, txt(shop_name), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font(family, "", 11)
     pdf.cell(0, 7, f"Invoice {invoice_no(invoice['id'])}", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 7, _latin(f"Date: {local_time_label(invoice['created_at'])}"),
+    pdf.cell(0, 7, txt(f"Date: {local_time_label(invoice['created_at'])}"),
              new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 7, _latin(f"Bill to: {invoice['user_name']}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 7, txt(f"Bill to: {invoice['user_name']}"), new_x="LMARGIN", new_y="NEXT")
     if address_text:
-        pdf.set_font("Helvetica", "", 9)
+        pdf.set_font(family, "", 9)
         for line in address_text.splitlines()[:8]:
-            pdf.cell(0, 5, _latin(line), new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(0, 5, txt(line), new_x="LMARGIN", new_y="NEXT")
     pdf.ln(6)
 
-    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_font(family, "B", 11)
     pdf.cell(150, 8, "Item", border="B")
     pdf.cell(40, 8, "Price", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "", 11)
+    pdf.set_font(family, "", 11)
     for l in items:
         price = listing_price(l)
-        pdf.cell(150, 8, _latin(f"#{l['id']} {l['card']}"))
+        pdf.cell(150, 8, txt(f"#{l['id']} {l['card']}"))
         pdf.cell(40, 8, f"${price:.2f}" if price is not None else "TBC",
                  align="R", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
     pdf.cell(150, 8, "Subtotal")
     pdf.cell(40, 8, f"${invoice['subtotal']:.2f}", align="R", new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(150, 8, _latin(f"Delivery: {invoice['delivery']}"))
+    pdf.cell(150, 8, txt(f"Delivery: {invoice['delivery']}"))
     pdf.cell(40, 8, f"+${invoice['delivery_fee']:.2f}", align="R",
              new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "B", 13)
+    pdf.set_font(family, "B", 13)
     pdf.cell(150, 10, "Total", border="T")
     pdf.cell(40, 10, f"${invoice['total']:.2f}", border="T", align="R",
              new_x="LMARGIN", new_y="NEXT")
     pdf.ln(8)
-    pdf.set_font("Helvetica", "I", 10)
+    pdf.set_font(family, "I", 10)
     pdf.cell(0, 6, "Thank you for your purchase!", new_x="LMARGIN", new_y="NEXT")
     return bytes(pdf.output())
 

@@ -1,0 +1,4 @@
+# Invoices print Japanese and Chinese card names, so the build needs a CJK font.
+# Without one, fpdf2 falls back to a Latin-1 face and those names become "?".
+[phases.setup]
+aptPkgs = ["fonts-noto-cjk", "fonts-dejavu-core"]

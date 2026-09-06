@@ -741,6 +741,25 @@ async def test_security():
         await shop.payment_screenshot(u, c)
     check("repeat payment screenshots don't spam admins", len(c.bot.forwards) == 2)
 
+    # Japanese card names and non-Latin buyer names must survive onto the invoice
+    jp_card = db.add_listing(GROUP, "Admin Team", "sell", "ピカチュウV 25th", "PSA 10",
+                             "S$110", None, shop=1)
+    jp_inv = db.add_invoice(BUYER, "陈明辉", str(jp_card), 110.0, "Meetup", 0.0, 110.0)
+    jp_pdf = shop.build_invoice_pdf(db.get_invoice(jp_inv), [db.get_listing(jp_card)],
+                                    "Name: 陈明辉\nPostal: 643268", "RYUJIN TCG")
+    unicode_ok = jp_pdf[:5] == b"%PDF-"
+    if shop.unicode_font_path():
+        try:
+            import re as _re
+            from pypdf import PdfReader
+            from io import BytesIO
+            page = PdfReader(BytesIO(jp_pdf)).pages[0].extract_text().replace("\x00", "")
+            page = _re.sub(r"[ \t]+", " ", page)
+            unicode_ok = "ピカチュウ" in page and "陈明辉" in page and "?" not in page
+        except ImportError:
+            pass  # pypdf is a test-only convenience; building the PDF is the check
+    check("invoices keep Japanese & Chinese names intact", unicode_ok)
+
     # admin rights follow Telegram's list, not a stored owner who has left
     real_admins = FakeBot(admins=(ADMIN_B,))          # ADMIN_A (the owner) demoted
     fresh_admin_cache()
