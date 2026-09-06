@@ -790,6 +790,35 @@ async def test_security():
             pass  # pypdf is a test-only convenience; building the PDF is the check
     check("invoices keep Japanese & Chinese names intact", unicode_ok)
 
+    # a logo must sit above the text, never behind it
+    try:
+        import re as _re2
+        import zlib as _zlib
+        from PIL import Image as _Image
+        _Image.new("RGB", (1408, 724), (18, 60, 48)).save(shop.LOGO_PATH)
+        logo_pdf = shop.build_invoice_pdf(db.get_invoice(jp_inv),
+                                          [db.get_listing(jp_card)],
+                                          "Name: X\nPostal: 1", "RYUJIN TCG")
+        body = ""
+        for _m in _re2.finditer(rb"stream\r?\n(.*?)endstream", logo_pdf, _re2.S):
+            try:
+                chunk = _zlib.decompress(_m.group(1)).decode("latin-1")
+            except Exception:
+                continue
+            if " Do" in chunk and " Td" in chunk:
+                body = chunk
+                break
+        img = _re2.search(r"q ([\d.]+) 0 0 ([\d.]+) ([\d.]+) ([\d.]+) cm /I\d+ Do Q", body)
+        baselines = [float(x.group(2))
+                     for x in _re2.finditer(r"BT ([\d.]+) ([\d.]+) Td \(", body)]
+        clear = False
+        if img and baselines:
+            height, bottom = float(img.group(2)), float(img.group(4))
+            clear = max(baselines) < bottom and height < 100  # pt, i.e. a band
+        check("the invoice logo never overlaps the text", clear)
+    finally:
+        shop.LOGO_PATH.unlink(missing_ok=True)
+
     # admin rights follow Telegram's list, not a stored owner who has left
     real_admins = FakeBot(admins=(ADMIN_B,))          # ADMIN_A (the owner) demoted
     fresh_admin_cache()

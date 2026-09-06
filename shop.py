@@ -57,6 +57,8 @@ RESUBMIT_COOLDOWN_SECONDS = 5 * 60  # between payment-proof notifications to adm
 # stored beside the database so it survives redeploys on a mounted volume
 LOGO_PATH = Path(db.DB_PATH).parent / "invoice_logo.png"
 
+LOGO_MAX_HEIGHT_MM = 28  # a header band, not half the page
+
 
 _PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
 
@@ -240,9 +242,21 @@ def build_invoice_pdf(invoice, items, address_text: str | None, shop_name: str) 
     # logo banner across the top, when one has been set with /setlogo
     if LOGO_PATH.exists():
         try:
+            from PIL import Image
+            with Image.open(LOGO_PATH) as img:
+                img_w, img_h = img.size
             usable = pdf.w - 2 * pdf.l_margin
-            pdf.image(str(LOGO_PATH), x=pdf.l_margin, y=pdf.t_margin, w=usable)
-            pdf.set_y(pdf.get_y() + 4)
+            # keep it a header band: a tall logo would otherwise fill the page
+            width = usable
+            height = width * img_h / max(img_w, 1)
+            if height > LOGO_MAX_HEIGHT_MM:
+                height = LOGO_MAX_HEIGHT_MM
+                width = height * img_w / max(img_h, 1)
+            pdf.image(str(LOGO_PATH), x=pdf.l_margin + (usable - width) / 2,
+                      y=pdf.t_margin, w=width, h=height)
+            # image() with an explicit y does NOT advance the cursor, so move the
+            # text below the banner ourselves or it prints on top of the logo
+            pdf.set_y(pdf.t_margin + height + 6)
         except Exception:
             pass  # unreadable image shouldn't stop the invoice
 
