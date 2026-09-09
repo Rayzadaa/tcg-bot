@@ -4,6 +4,8 @@ Run:  python bot.py
 """
 import logging
 import os
+import platform
+import socket
 import time
 
 import telegram
@@ -28,7 +30,7 @@ import report
 import shop
 import trading
 import wants
-from helpers import dm_or_redirect, is_group_admin
+from helpers import dm_or_redirect, esc, is_group_admin
 
 logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s: %(message)s", level=logging.INFO
@@ -131,12 +133,25 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 STARTED = time.time()
 BUILD = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "unknown")[:10]
 
+# Telegram never says who the other poller is, so each copy names itself —
+# that's how you tell which machine answered a /version.
+HOST = socket.gethostname()
+INSTANCE = os.environ.get("BOT_INSTANCE") or f"{HOST}/{os.getpid()}"
+ON_RAILWAY = any(k.startswith("RAILWAY_") for k in os.environ)
+WHERE = "Railway" if ON_RAILWAY else f"{platform.system()} ({HOST})"
+
+# Exactly one copy may poll a token. The deployed copy is the one that should
+# survive a clash; anything else yields. Override with BOT_PRIMARY=1/0.
+IS_PRIMARY = os.environ.get("BOT_PRIMARY", "1" if ON_RAILWAY else "0") == "1"
+
 
 async def version_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     up = int(time.time() - STARTED)
     await update.effective_message.reply_text(
         f"🤖 build: {BUILD}\n"
         f"up for: {up // 3600}h {up % 3600 // 60}m\n"
+        f"running on: {WHERE}\n"
+        f"instance: {INSTANCE}{'' if IS_PRIMARY else '  ⚠️ not the primary copy'}\n"
         f"python-telegram-bot {telegram.__version__}"
     )
 
@@ -149,25 +164,74 @@ async def unknown_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-_conflict_note = {"ts": 0.0}
+_conflict = {"last": 0.0, "count": 0, "told_owner": 0.0}
+
+CONFLICTS_BEFORE_YIELDING = 3
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     logging.error("Error while handling an update", exc_info=context.error)
-    # Conflict = another process is polling with this same bot token
-    if isinstance(context.error, Conflict) and time.time() - _conflict_note["ts"] > 3600:
-        _conflict_note["ts"] = time.time()
+    if not isinstance(context.error, Conflict):
+        return
+
+    # Conflict = a second process is polling this same token. Telegram tells us
+    # nothing about the other one, so we can only report who WE are and, if we
+    # aren't the copy that should be running, get out of the way.
+    now = time.time()
+    if now - _conflict["last"] > 120:
+        _conflict["count"] = 0          # an old, unrelated clash
+    _conflict["last"] = now
+    _conflict["count"] += 1
+    logging.error(
+        "TOKEN CONFLICT #%d — another process is polling this bot token. "
+        "This copy: instance=%s host=%s where=%s build=%s primary=%s",
+        _conflict["count"], INSTANCE, HOST, WHERE, BUILD, IS_PRIMARY,
+    )
+    db.set_setting("last_conflict_at", db.now_utc())
+    db.set_setting("last_conflict_seen_by", f"{INSTANCE} on {WHERE}")
+
+    if _conflict["count"] >= CONFLICTS_BEFORE_YIELDING and not IS_PRIMARY:
+        logging.error(
+            "Shutting this copy down: it is not the primary instance, and the "
+            "deployed copy owns this token. Set BOT_PRIMARY=1 here if this "
+            "machine is meant to be the one that runs."
+        )
         owner = db.get_setting("owner_id")
         if owner:
             try:
                 await context.bot.send_message(
                     int(owner),
-                    "⚠️ Another copy of me is running with this same bot token "
-                    "(for example Railway AND start_bot.bat on a PC at the same "
-                    "time). Telegram then splits messages randomly between the "
-                    "two copies, so commands lag and conversations break.\n\n"
-                    "Stop one of the copies — only one bot may run per token. "
-                    "Send /version to see which build answers.",
+                    f"🛑 A duplicate copy of me was running on <b>{esc(WHERE)}</b> "
+                    f"(instance <code>{esc(INSTANCE)}</code>) and has shut itself "
+                    f"down. The deployed copy keeps running — nothing else to do.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        context.application.stop_running()
+        return
+
+    if now - _conflict["told_owner"] > 3600:
+        _conflict["told_owner"] = now
+        owner = db.get_setting("owner_id")
+        if owner:
+            try:
+                await context.bot.send_message(
+                    int(owner),
+                    f"⚠️ <b>Another copy of me is running with this same bot "
+                    f"token.</b>\n\n"
+                    f"This message comes from the copy on <b>{esc(WHERE)}</b> "
+                    f"(instance <code>{esc(INSTANCE)}</code>, build "
+                    f"<code>{esc(BUILD)}</code>) — that one is fine and staying up.\n\n"
+                    f"The other copy is somewhere I can't see: Telegram never says "
+                    f"who it is. It's almost always <b>start_bot.bat</b> or "
+                    f"<b>python bot.py</b> left running on a PC. Close that window "
+                    f"and it stops.\n\n"
+                    f"Any copy started without <code>BOT_PRIMARY=1</code> now shuts "
+                    f"itself down automatically, so this should clear on its own "
+                    f"within a minute.\n\n"
+                    f"Send /version to see which copy answers.",
+                    parse_mode=ParseMode.HTML,
                 )
             except Exception:
                 pass
@@ -176,6 +240,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 async def post_init(application: Application):
     db.set_setting("bot_started_at", db.now_utc())
     logging.info("Subscribed update types: %s", [str(t) for t in Update.ALL_TYPES])
+    logging.info("This copy: instance=%s where=%s build=%s primary=%s",
+                 INSTANCE, WHERE, BUILD, IS_PRIMARY)
     events.reschedule_all(application)
     application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
     application.job_queue.run_repeating(shop.reminder_job, interval=12 * 3600, first=900)

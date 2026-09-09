@@ -837,6 +837,48 @@ async def test_security():
     check("a Telegram outage doesn't break admin checks", survived is True)
     fresh_admin_cache()
 
+    # a duplicate copy of the bot must stand down instead of fighting for the token
+    import importlib
+    import sys as _sys
+    from telegram.error import Conflict as _Conflict
+
+    class _App:
+        def __init__(self):
+            self.stopped = False
+
+        def stop_running(self):
+            self.stopped = True
+
+    def _load(env):
+        for key in ("RAILWAY_GIT_COMMIT_SHA", "BOT_PRIMARY", "BOT_INSTANCE"):
+            os.environ.pop(key, None)
+        os.environ.update(env)
+        _sys.modules.pop("bot", None)
+        import bot as _b
+        return importlib.reload(_b)
+
+    async def _clash(mod, times):
+        app, bot = _App(), FakeBot()
+        c = types.SimpleNamespace(error=_Conflict("terminated by other getUpdates"),
+                                  bot=bot, application=app)
+        for _ in range(times):
+            await mod.on_error(None, c)
+        return app
+
+    _saved = dict(os.environ)
+    try:
+        stray = await _clash(_load({}), 3)
+        brief = await _clash(_load({}), 1)
+        deployed = await _clash(_load({"RAILWAY_GIT_COMMIT_SHA": "abc1234567"}), 6)
+        pinned = await _clash(_load({"BOT_PRIMARY": "1"}), 5)
+        check("a duplicate bot copy shuts itself down",
+              stray.stopped and not brief.stopped
+              and not deployed.stopped and not pinned.stopped)
+    finally:
+        os.environ.clear()
+        os.environ.update(_saved)
+        _sys.modules.pop("bot", None)
+
     # claims are atomic — only one buyer can win the same card
     hot = db.add_listing(GROUP, "Admin Team", "sell", "Hot Slab", "PSA 10", "S$500",
                          None, shop=1)
