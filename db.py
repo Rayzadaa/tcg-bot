@@ -337,6 +337,27 @@ def search_listings(term: str, limit=10):
         ).fetchall()
 
 
+def shop_listings(limit=30):
+    """Claim-sales stock still live — what the admin team can edit."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE status IN ('open', 'claimed') "
+            "AND (shop = 1 OR user_id < 0) ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
+def invoices_with_listing(listing_id: int, statuses=("unpaid", "submitted")):
+    """Invoices covering a listing — listing_ids is a comma-separated string."""
+    marks = ", ".join("?" for _ in statuses)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM invoices WHERE status IN ({marks})", tuple(statuses)
+        ).fetchall()
+    return [r for r in rows
+            if str(listing_id) in (r["listing_ids"] or "").split(",")]
+
+
 def user_open_listings(user_id: int):
     with get_conn() as conn:
         return conn.execute(

@@ -105,6 +105,7 @@ ADMIN_HELP = """
 /invitewinner [n] [prize] — announce the top n inviters in the group
 /postleaderboard — post/refresh the pinned leaderboard in the invites topic
 /resetinvites — start a new invite-contest season
+/stock — claim-sales stock: ✏️ edit any card's name, price or details
 /orders — recent invoices &amp; payment status
 /invoicepdf &lt;id&gt; — a paid order's invoice + shipping address (sent to your DM)
 /ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM

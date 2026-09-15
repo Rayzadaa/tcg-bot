@@ -819,6 +819,46 @@ async def test_security():
     finally:
         shop.LOGO_PATH.unlink(missing_ok=True)
 
+    # the admin team can fix claim-sales stock whoever posted it
+    team_card = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Pikchu V", "PSA 10",
+                               "S$110", None, shop=1)
+    db.set_listing_message(team_card, 8801, source_message_id=8801)
+    fresh_admin_cache()
+    c = ctx()
+    q, state = await tap(trading.listing_edit_start, c, ADMIN_B, f"ledit:{team_card}")
+    other_admin_ok = not [a for a in q.answers if a]
+    fresh_admin_cache()
+    c2 = ctx()
+    q2, _ = await tap(trading.listing_edit_start, c2, OTHER, f"ledit:{team_card}")
+    member_blocked = any("not your listing" in (a or "") for a in q2.answers)
+    check("any admin can edit claim-sales stock, members cannot",
+          other_admin_ok and member_blocked)
+
+    # editing a claimed shop card warns the buyer and voids the stale invoice
+    db.claim_listing(team_card, BUYER, "Fernando")
+    stale = db.add_invoice(BUYER, "Fernando", str(team_card), 110.0, "Meetup", 0.0, 110.0)
+    fresh_admin_cache()
+    c3 = ctx()
+    await tap(trading.listing_edit_start, c3, ADMIN_B, f"ledit:{team_card}")
+    await tap(trading.listing_field_callback, c3, ADMIN_B, f"lfld:{team_card}:price")
+    u3, _ = dm_update(ADMIN_B, "S$95", "AdminB")
+    await trading.listing_edit_value(u3, c3)
+    told = any("updated the card you claimed" in t for t in c3.bot.to_chat(BUYER))
+    check("revising a claimed card notifies the buyer and voids the invoice",
+          told and db.get_invoice(stale)["status"] == "cancelled"
+          and db.get_listing(team_card)["price_or_want"] == "S$95")
+
+    # but a settled order stays locked
+    paid_card = db.add_listing(GROUP, "Admin Team", "sell", "Sold Slab", "PSA 10",
+                               "S$200", None, shop=1)
+    db.claim_listing(paid_card, OTHER, "Bob")
+    settled = db.add_invoice(OTHER, "Bob", str(paid_card), 200.0, "Meetup", 0.0, 200.0)
+    db.set_invoice_status(settled, "paid", only_from=("unpaid",))
+    fresh_admin_cache()
+    q4, _ = await tap(trading.listing_edit_start, ctx(), ADMIN_B, f"ledit:{paid_card}")
+    check("a paid order can no longer be edited",
+          any("already been paid" in (a or "") for a in q4.answers))
+
     # admin rights follow Telegram's list, not a stored owner who has left
     real_admins = FakeBot(admins=(ADMIN_B,))          # ADMIN_A (the owner) demoted
     fresh_admin_cache()

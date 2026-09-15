@@ -40,6 +40,7 @@ events with RSVP + reminders, and group admin tools.
 | `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
 | `/report [reason]` | anyone | reply to a post, or DM | scam/bait report DM'd to all admins with forwarded evidence; command is deleted so the reporter stays anonymous |
 | `/cart`, `/invoice`, `/address`, `/history`, `/cancelpay` | anyone | DM | claim-sales checkout: cart with totals, delivery choice, PDF invoice + PayNow QR, payment-screenshot approval, past invoices |
+| `/stock` | admins | anywhere (answered in DM) | every live claim-sales card with ✏️ Edit / Mark-as-sold buttons; any admin may edit any shop card, including claimed ones (the buyer is notified and an unpaid invoice is cancelled) |
 | `/orders`, `/ship <id> <tracking> [carrier]` | admins | anywhere | invoice overview; mark shipped (buyer gets a tracking DM) |
 | `/invoicepdf <id>` | admins | anywhere (answered in DM) | rebuilds a **paid** order's invoice PDF including the buyer's shipping address, so you can post the parcel |
 | `/setpaynow`, `/setdelivery`, `/setshop` | admins | anywhere | PayNow QR target (UEN/mobile), delivery options & fees, invoice shop name |

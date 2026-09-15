@@ -862,6 +862,10 @@ async def refresh_group_post(context, listing):
     group_id = db.get_group_id()
     if not (group_id and listing["message_id"]):
         return
+    if listing["status"] == "claimed" and listing["source"] == "bot":
+        # keep the 🔒 CLAIMED stamp rather than reverting it to an open listing
+        await edit_group_post_claimed(context, listing["id"])
+        return
     siblings = db.listings_by_group_message(listing["message_id"])
     try:
         if listing["source"] == "member":
@@ -897,23 +901,118 @@ async def refresh_group_post(context, listing):
         pass  # post may be too old to edit; the DB is still correct
 
 
+def is_shop_listing(listing) -> bool:
+    """Claim-sales stock: the admin team's, not one member's."""
+    return bool(listing["shop"]) or is_anon_listing(listing)
+
+
 async def _may_edit(context, listing, user_id) -> str | None:
     """None if the user may edit, else the reason they can't."""
     if listing is None:
         return "Listing not found."
     is_owner = listing["user_id"] == user_id
-    if not is_owner and not (
-        is_anon_listing(listing) and await is_group_admin(context, user_id)
-    ):
+    # claim-sales stock belongs to the whole admin team, however it was posted
+    is_shop_admin = is_shop_listing(listing) and await is_group_admin(context, user_id)
+    if not is_owner and not is_shop_admin:
         return "That's not your listing."
     if listing["status"] == "closed":
         return f"Listing #{listing['id']} is already closed."
     if listing["status"] == "claimed":
-        return (
-            f"Listing #{listing['id']} is claimed and awaiting payment — editing it "
-            f"now would change what the buyer owes. Ask an admin to /reopen it first."
-        )
+        if not is_shop_admin:
+            return (
+                f"Listing #{listing['id']} is claimed and awaiting payment — editing "
+                f"it now would change what the buyer owes. Ask an admin to /reopen "
+                f"it first."
+            )
+        # admins may still fix shop stock after a claim, but not after it's paid
+        if db.invoices_with_listing(listing["id"], ("paid",)):
+            return (
+                f"Listing #{listing['id']} has already been paid for. Editing it now "
+                f"would change a settled order — sort it out with the buyer instead."
+            )
     return None
+
+
+async def after_shop_edit(context, listing, field: str):
+    """A claimed shop item changed: keep the buyer and their invoice honest."""
+    if listing["status"] != "claimed" or not is_shop_listing(listing):
+        return
+    buyer = listing["claimed_by"]
+    if not buyer:
+        return
+    open_invoices = db.invoices_with_listing(listing["id"])
+    for inv in open_invoices:
+        db.set_invoice_status(inv["id"], "cancelled")
+    price = listing["price_or_want"] or "see the post"
+    note = (
+        f"✏️ <b>An admin updated the card you claimed</b>\n"
+        f"🃏 #{listing['id']} {esc(listing['card'])}\n"
+        f"📝 {esc(listing['details'])}\n"
+        f"💵 {esc(price)}\n"
+    )
+    if open_invoices:
+        note += (
+            f"\nYour previous invoice was cancelled because the details changed — "
+            f"send /invoice again for an updated one."
+        )
+    else:
+        note += "\nIt's still in your /cart — send /invoice when you're ready."
+    try:
+        await context.bot.send_message(buyer, note, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass  # buyer never started the bot; the cart still reflects the change
+    return len(open_invoices)
+
+
+async def stock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admins: browse claim-sales stock and edit any of it."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "The claim-sales stock list")
+        return
+    rows = db.shop_listings()
+    if not rows:
+        await dm_or_redirect(
+            update, context,
+            "📦 No claim-sales stock is live right now. Post a card in the Claim "
+            "Sales topic — /claimtemplate has the format.",
+        )
+        return
+    if update.effective_chat.type != "private":
+        user = update.effective_user
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — sent your stock list "
+            f"({len(rows)} cards) to your DM.",
+        )
+    header = (
+        f"📦 <b>Claim-sales stock</b> — {len(rows)} live\n"
+        f"Tap ✏️ to fix a card name, price or details. The group post updates itself."
+    )
+    try:
+        await context.bot.send_message(
+            update.effective_user.id, header, parse_mode=ParseMode.HTML
+        )
+        for r in rows:
+            price = esc(r["price_or_want"]) or "—"
+            state = "🔒 claimed" if r["status"] == "claimed" else "🟢 open"
+            await context.bot.send_message(
+                update.effective_user.id,
+                f"<b>#{r['id']}</b> {esc(r['card'])}\n"
+                f"📝 {esc(r['details'])}\n💵 {price} · {state}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✏️ Edit", callback_data=f"ledit:{r['id']}"),
+                    InlineKeyboardButton("✅ Mark as sold",
+                                         callback_data=f"close:{r['id']}"),
+                ]]),
+            )
+    except Exception:
+        await dm_or_redirect(
+            update, context,
+            f"⚠️ I couldn't DM you — tap @{context.bot.username} and press "
+            f"<b>Start</b>, then try again.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def editlisting_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1011,9 +1110,14 @@ async def listing_edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE)
     db.update_listing_fields(listing["id"], **{column: update.message.text.strip()[:limit]})
     listing = db.get_listing(listing["id"])
     await refresh_group_post(context, listing)
+    cancelled = await after_shop_edit(context, listing, field)
+    note = "Updated ✅ — the group post now shows the new details."
+    if listing["status"] == "claimed":
+        note += "\n📩 The buyer has been told what changed."
+        if cancelled:
+            note += " Their unpaid invoice was cancelled so they re-run /invoice."
     await update.message.reply_text(
-        "Updated ✅ — the group post now shows the new details.\n\n"
-        + listing_edit_summary(listing),
+        note + "\n\n" + listing_edit_summary(listing),
         parse_mode=ParseMode.HTML, reply_markup=listing_edit_keyboard(listing["id"]),
     )
     return L_CHOOSE
@@ -1181,6 +1285,7 @@ def register(application):
     )
     application.add_handler(conv)
     application.add_handler(edit_conv)
+    application.add_handler(CommandHandler(["stock", "shoplistings"], stock_cmd))
     application.add_handler(CommandHandler("listings", listings_cmd))
     application.add_handler(CommandHandler(["claimtemplate", "template"], claimtemplate_cmd))
     application.add_handler(CommandHandler("search", search_cmd))
