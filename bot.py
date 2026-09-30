@@ -99,6 +99,8 @@ ADMIN_HELP = """
 /adminonly — send inside a topic to lock it to admins (members' posts removed)
 /postlimit on|off — one WTS/WTB/trade post per member per day
 /expiry &lt;days&gt;|off — auto-close stale listings (default 14 days)
+/ban — reply to a member: ban them and remove all their posts
+/unban &lt;id&gt; · /banned — reverse a ban / list bans
 /strike — reply to a member: issue a strike (2 = mute, 3 = ban)
 /unstrike — reply to a member: remove their latest strike
 /digest on|off|now — weekly Sunday summary post

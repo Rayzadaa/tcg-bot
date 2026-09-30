@@ -244,8 +244,8 @@ async def offers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mine = []
     for offer in rows:
         listing = db.get_listing(offer["listing_id"])
-        if listing is None:
-            continue
+        if listing is None or listing["status"] != "open":
+            continue  # sold, claimed or pulled — accepting it would only fail
         if listing["user_id"] == user.id or (_is_shop(listing) and is_admin):
             mine.append((offer, listing))
     if update.effective_chat.type != "private":

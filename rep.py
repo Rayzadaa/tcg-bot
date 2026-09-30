@@ -12,7 +12,14 @@ from datetime import datetime, timedelta
 
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import (
+    ApplicationHandlerStop,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 import config
 import db
@@ -23,6 +30,7 @@ from helpers import (
     esc,
     group_cleanup_note,
     is_group_admin,
+    local_time_label,
     mention,
 )
 
@@ -262,7 +270,200 @@ async def unstrike_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ---------- bans ----------
+
+async def _delete_listing_posts(context, listing) -> int:
+    """Removes the group messages for one listing: the bot's post and, for a
+    member's direct topic post, their original too."""
+    group_id = db.get_group_id()
+    if not group_id:
+        return 0
+    gone = 0
+    for message_id in {listing["message_id"], listing["source_message_id"]}:
+        if not message_id:
+            continue
+        try:
+            await context.bot.delete_message(group_id, message_id)
+            gone += 1
+        except Exception:
+            pass  # too old to delete, already gone, or no delete rights
+    return gone
+
+
+async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bans a member and takes every post of theirs down."""
+    msg = update.effective_message
+    admin = update.effective_user
+    if not await is_group_admin(context, admin.id):
+        await admin_only_notice(update, context, "Banning members")
+        return
+
+    target_id, target_name = await _resolve_target(msg)
+    args = context.args or []
+    if target_id is None and args and args[0].lstrip("-").isdigit():
+        target_id = int(args[0])
+        target_name = str(target_id)
+        args = args[1:]
+    if target_id is None:
+        await dm_or_redirect(
+            update, context,
+            "To ban someone, <b>reply to their message</b> with /ban &lt;reason&gt; — "
+            "or use /ban &lt;user id&gt; &lt;reason&gt;.\n\n"
+            "It removes every listing of theirs, cancels their unpaid invoices and "
+            "deletes their messages from the group.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if target_id <= 0 or target_id == context.bot.id:
+        # a channel/group id (negative) or me — neither is a member to ban
+        await dm_or_redirect(
+            update, context,
+            f"<code>{target_id}</code> isn't a member id. Reply to the person's "
+            f"message with /ban &lt;reason&gt; instead.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    if await is_group_admin(context, target_id):
+        await dm_or_redirect(update, context, "You can't ban an admin 🙂")
+        return
+    reason = " ".join(args).strip()
+
+    # 1. take their listings out of the group, then out of search
+    listings = db.user_listings_all(target_id)
+    deleted_posts = 0
+    for listing in listings:
+        deleted_posts += await _delete_listing_posts(context, listing)
+    counts = db.purge_member_data(target_id)
+
+    # 2. remove them from the group, revoking their own messages with them
+    group_id = db.get_group_id()
+    banned_ok = False
+    if group_id:
+        try:
+            await context.bot.ban_chat_member(
+                group_id, target_id, revoke_messages=True
+            )
+            banned_ok = True
+        except Exception:
+            pass  # bot lacks ban rights, or they already left
+    db.add_ban(target_id, target_name, reason, admin.id, display_name(admin),
+               removed=counts["listings"])
+
+    summary = (
+        f"🚫 <b>Banned</b> {esc(target_name)}"
+        + (f" — {esc(reason)}" if reason else "")
+        + f"\n\n🗑 {counts['listings']} listing(s) removed"
+        f" · {deleted_posts} group post(s) deleted\n"
+        f"🧾 {counts['invoices']} unpaid invoice(s) cancelled\n"
+        f"💰 {counts['offers']} pending offer(s) withdrawn\n"
+        f"🔁 {counts['claims']} claim(s) released back on sale\n"
+        f"🤝 {counts['invites']} invite credit(s) voided"
+    )
+    if counts["paid_kept"]:
+        summary += (
+            f"\n\n💵 {counts['paid_kept']} card(s) they had already <b>paid</b> for "
+            f"are still held for them — decide whether to post or refund "
+            f"(/orders), then /reopen if you want them back on sale."
+        )
+    if not banned_ok:
+        summary += ("\n\n⚠️ I couldn't remove them from the group — give me the "
+                    "<b>Ban users</b> permission, then re-run this.")
+    summary += "\n\nThey can no longer use me. Undo with /unban " + str(target_id)
+    await dm_or_redirect(update, context, summary, parse_mode=ParseMode.HTML)
+
+    if group_id and banned_ok:
+        try:
+            await context.bot.send_message(
+                group_id,
+                f"🚫 <b>{esc(target_name)} has been banned</b>"
+                + (f" — {esc(reason)}" if reason else "")
+                + "\nTheir listings have been removed.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+
+
+async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Unbanning members")
+        return
+    args = context.args or []
+    target_id, _ = await _resolve_target(update.effective_message)
+    if target_id is None and args and args[0].lstrip("-").isdigit():
+        target_id = int(args[0])
+    if target_id is None:
+        await dm_or_redirect(update, context, "Usage: /unban <user id> (see /banned)")
+        return
+    if not db.remove_ban(target_id):
+        await dm_or_redirect(update, context, f"{target_id} isn't banned.")
+        return
+    group_id = db.get_group_id()
+    if group_id:
+        try:
+            await context.bot.unban_chat_member(group_id, target_id, only_if_banned=True)
+        except Exception:
+            pass
+    await dm_or_redirect(
+        update, context,
+        f"✅ Unbanned {target_id} — they can rejoin and use me again.\n"
+        f"<i>Their removed listings stay removed; they can post fresh ones.</i>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def banned_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "The ban list")
+        return
+    rows = db.banned_list()
+    if not rows:
+        await dm_or_redirect(update, context, "🚫 Nobody is banned.")
+        return
+    lines = [
+        f"• <code>{r['user_id']}</code> {esc(r['user_name'])}"
+        + (f" — {esc(r['reason'])}" if r["reason"] else "")
+        + f"  <i>({local_time_label(r['created_at'])})</i>"
+        for r in rows
+    ]
+    await dm_or_redirect(
+        update, context,
+        f"🚫 <b>Banned members ({len(rows)})</b>\n" + "\n".join(lines) +
+        "\n\nUndo with /unban &lt;user id&gt;.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def block_banned(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Registered first: a banned member gets no further handling anywhere."""
+    user = update.effective_user
+    if user is not None and db.is_banned(user.id):
+        raise ApplicationHandlerStop
+
+
+async def block_banned_taps(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Buttons need blocking too — old posts stay tappable in their client, so
+    without this a banned member could still join giveaways, RSVP or farm rep."""
+    user = update.effective_user
+    if user is not None and db.is_banned(user.id):
+        try:
+            await update.callback_query.answer(
+                "You can no longer use this bot.", show_alert=True
+            )
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+
+
 def register(application):
+    # group=-1: runs before everything, so a banned member is simply ignored
+    application.add_handler(
+        MessageHandler(filters.ALL, block_banned), group=-1
+    )
+    application.add_handler(CallbackQueryHandler(block_banned_taps), group=-1)
+    application.add_handler(CommandHandler("ban", ban_cmd))
+    application.add_handler(CommandHandler("unban", unban_cmd))
+    application.add_handler(CommandHandler("banned", banned_cmd))
     application.add_handler(CommandHandler("rep", rep_cmd))
     application.add_handler(CommandHandler("strike", strike_cmd))
     application.add_handler(CommandHandler("unstrike", unstrike_cmd))

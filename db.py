@@ -139,6 +139,16 @@ def init_db():
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS bans (
+                user_id    INTEGER PRIMARY KEY,
+                user_name  TEXT NOT NULL,
+                reason     TEXT,
+                by_admin   INTEGER NOT NULL,
+                by_name    TEXT,
+                removed    INTEGER NOT NULL DEFAULT 0,   -- listings taken down
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS strikes (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id    INTEGER NOT NULL,
@@ -815,6 +825,113 @@ def remove_want(want_id: int, user_id: int) -> bool:
 def all_wants():
     with get_conn() as conn:
         return conn.execute("SELECT * FROM wants").fetchall()
+
+
+# ---------- bans ----------
+
+def add_ban(user_id, user_name, reason, by_admin, by_name, removed=0):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO bans (user_id, user_name, reason, by_admin, by_name, removed) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET reason = excluded.reason, "
+            "by_admin = excluded.by_admin, by_name = excluded.by_name, "
+            "removed = excluded.removed, created_at = datetime('now')",
+            (user_id, user_name, reason, by_admin, by_name, removed),
+        )
+
+
+def is_banned(user_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM bans WHERE user_id = ?", (user_id,)
+        ).fetchone() is not None
+
+
+def remove_ban(user_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM bans WHERE user_id = ?", (user_id,)).rowcount > 0
+
+
+def banned_list(limit=30):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM bans ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def user_listings_all(user_id: int):
+    """Every listing a member still has visible, whatever its state."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE user_id = ? AND status != 'removed' "
+            "ORDER BY id DESC",
+            (user_id,),
+        ).fetchall()
+
+
+def paid_listing_ids(user_id: int) -> set:
+    """Listings this member has already paid for — never put those back on sale."""
+    paid = set()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT listing_ids FROM invoices WHERE user_id = ? AND status = 'paid'",
+            (user_id,),
+        ).fetchall()
+    for row in rows:
+        for lid in (row["listing_ids"] or "").split(","):
+            if lid.strip().isdigit():
+                paid.add(int(lid))
+    return paid
+
+
+def purge_member_data(user_id: int) -> dict:
+    """Takes a banned member's content out of circulation. Returns what changed.
+    Deals and strikes are kept — they are the group's record, not their content."""
+    counts = {}
+    keep = paid_listing_ids(user_id)
+    with get_conn() as conn:
+        counts["listings"] = conn.execute(
+            "UPDATE listings SET status = 'removed' WHERE user_id = ? "
+            "AND status != 'removed'",
+            (user_id,),
+        ).rowcount
+        # a card they paid for stays theirs — releasing it would let the shop
+        # sell the same card twice and lose the trail to the money already taken
+        holes = ",".join("?" * len(keep))
+        counts["claims"] = conn.execute(
+            "UPDATE listings SET status = 'open', claimed_by = NULL, "
+            "claimed_by_name = NULL, agreed_price = NULL "
+            "WHERE claimed_by = ? AND status = 'claimed'"
+            + (f" AND id NOT IN ({holes})" if keep else ""),
+            (user_id, *sorted(keep)),
+        ).rowcount
+        counts["paid_kept"] = conn.execute(
+            "SELECT COUNT(*) AS n FROM listings WHERE claimed_by = ? "
+            "AND status = 'claimed'",
+            (user_id,),
+        ).fetchone()["n"]
+        counts["invoices"] = conn.execute(
+            "UPDATE invoices SET status = 'cancelled' WHERE user_id = ? "
+            "AND status IN ('unpaid', 'submitted')",
+            (user_id,),
+        ).rowcount
+        counts["offers"] = conn.execute(
+            "UPDATE offers SET status = 'withdrawn' WHERE buyer_id = ? "
+            "AND status IN ('pending', 'countered')",
+            (user_id,),
+        ).rowcount
+        counts["wants"] = conn.execute(
+            "DELETE FROM wants WHERE user_id = ?", (user_id,)
+        ).rowcount
+        # their invite credits stop counting so a banned member can't win the contest
+        counts["invites"] = conn.execute(
+            "UPDATE invites SET status = 'void' WHERE inviter_id = ? "
+            "AND status = 'joined'",
+            (user_id,),
+        ).rowcount
+        conn.execute("DELETE FROM invite_links WHERE user_id = ?", (user_id,))
+    return counts
 
 
 # ---------- strikes ----------

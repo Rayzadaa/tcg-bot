@@ -397,6 +397,15 @@ async def test_offers():
     check("unrelated member sees nothing",
           "No offers waiting" in u5.message.replies[0][0])
 
+    # an offer on a card that's gone is no longer dangled in front of the seller
+    db.close_listing(lid2)          # sold to someone else
+    c = ctx()
+    u6, _ = dm_update(SELLER, "/offers")
+    await offers.offers_cmd(u6, c)
+    check("offers on pulled listings drop off /offers",
+          "No offers waiting" in u6.message.replies[0][0])
+    db.reopen_listing(lid2)
+
 
 async def test_member_listings():
     section("Member listings: post, edit, expire")
@@ -939,6 +948,152 @@ async def test_security():
           db.get_invite_link(ADMIN_B)["link"] == before)
 
 
+async def test_bans():
+    section("Bans")
+    SPAMMER = 4242
+    fresh_admin_cache()
+
+    # a spammer with a bot-posted card, a direct topic post, a claim, an unpaid
+    # invoice, a live offer, a wishlist term and an invite credit
+    posted = db.add_listing(SPAMMER, "Spammer", "sell", "Fake Charizard", "PSA 10",
+                            "S$50", None)
+    db.set_listing_message(posted, 7101)
+    direct = db.add_listing(SPAMMER, "Spammer", "buy", "Cheap slabs", "", "any", None,
+                            source="topic", source_message_id=7102)
+    db.set_listing_message(direct, 7103, source_message_id=7102)
+
+    unpaid_card = db.add_listing(GROUP, "Admin Team", "sell", "Umbreon VMAX", "PSA 9",
+                                 "S$300", None, shop=1)
+    settled_card = db.add_listing(GROUP, "Admin Team", "sell", "Lugia V", "PSA 10",
+                                  "S$900", None, shop=1)
+    db.claim_listing(unpaid_card, SPAMMER, "Spammer")
+    db.claim_listing(settled_card, SPAMMER, "Spammer")
+    open_inv = db.add_invoice(SPAMMER, "Spammer", str(unpaid_card), 300.0, "Mail", 2.0, 302.0)
+    paid_inv = db.add_invoice(SPAMMER, "Spammer", str(settled_card), 900.0, "Mail", 2.0, 902.0)
+    db.set_invoice_status(paid_inv, "paid", only_from=("unpaid",))
+
+    seller_card = db.add_listing(SELLER, "Max", "sell", "Gengar VMAX", "PSA 9",
+                                 "S$400", None)
+    db.add_offer(seller_card, SPAMMER, "Spammer", 350.0)
+    db.add_want(SPAMMER, "Spammer", "charizard")
+    db.add_invite(3131, "Newbie", SPAMMER, "Spammer")
+
+    c = ctx(args=["scam", "reports"])
+    u, m = group_update(ADMIN_A, text="/ban scam reports", reply_to=7101, name="RyanAdmin")
+    m.reply_to_message = types.SimpleNamespace(message_id=7101, from_user=user(SPAMMER, "Spammer"))
+    await rep.ban_cmd(u, c)
+
+    check("ban deletes the member's group posts",
+          {7101, 7102, 7103} <= set(c.bot.deleted))
+    check("ban takes their listings out of search",
+          db.get_listing(posted)["status"] == "removed"
+          and db.get_listing(direct)["status"] == "removed"
+          and all(r["id"] not in (posted, direct) for r in db.open_listings(50)))
+    check("ban releases an unpaid claim back on sale",
+          db.get_listing(unpaid_card)["status"] == "open"
+          and db.get_listing(unpaid_card)["claimed_by"] is None
+          and db.get_invoice(open_inv)["status"] == "cancelled")
+    check("a card they already paid for is NOT resold",
+          db.get_listing(settled_card)["status"] == "claimed"
+          and db.get_listing(settled_card)["claimed_by"] == SPAMMER
+          and db.get_invoice(paid_inv)["status"] == "paid")
+    check("the admin is told about the paid card still owed",
+          any("already <b>paid</b> for" in t for t in c.bot.to_chat(ADMIN_A)))
+    check("ban withdraws their offers, wishlist and invite credits",
+          not [o for o in db.live_offers() if o["buyer_id"] == SPAMMER]
+          and not db.user_wants(SPAMMER) and db.invite_count(SPAMMER) == 0)
+    check("ban removes them from the group and revokes their messages",
+          SPAMMER in c.bot.banned)
+    check("the group is told who was banned",
+          any("has been banned" in t for t in c.bot.to_chat(GROUP)))
+
+    # they are locked out of the bot everywhere
+    stopped = False
+    try:
+        await rep.block_banned(*[dm_update(SPAMMER, "/sell", "Spammer")[0], ctx()])
+    except Exception as exc:
+        stopped = type(exc).__name__ == "ApplicationHandlerStop"
+    ok_member = True
+    try:
+        await rep.block_banned(dm_update(BUYER, "/sell", "Fernando")[0], ctx())
+    except Exception:
+        ok_member = False
+    check("a banned member gets no further handling; others are unaffected",
+          stopped and ok_member)
+
+    # old posts stay tappable in their client — buttons must be blocked too,
+    # or a banned member could still join giveaways, RSVP or farm reputation
+    def button_update(uid, name):
+        q = types.SimpleNamespace(data="gjoin:1", from_user=user(uid, name), answers=[])
+
+        async def answer(t=None, **kw):
+            q.answers.append(t)
+
+        q.answer = answer
+        return types.SimpleNamespace(callback_query=q, effective_user=user(uid, name)), q
+
+    tap_stopped = False
+    bu, bq = button_update(SPAMMER, "Spammer")
+    try:
+        await rep.block_banned_taps(bu, ctx())
+    except Exception as exc:
+        tap_stopped = type(exc).__name__ == "ApplicationHandlerStop"
+    tap_stopped = tap_stopped and any("no longer use" in (a or "") for a in bq.answers)
+    tap_ok = True
+    try:
+        await rep.block_banned_taps(button_update(BUYER, "Fernando")[0], ctx())
+    except Exception:
+        tap_ok = False
+    check("a banned member's button taps are blocked, everyone else's aren't",
+          tap_stopped and tap_ok)
+
+    # admins are out of reach
+    fresh_admin_cache()
+    c2 = ctx()
+    u2, m2 = group_update(ADMIN_B, text="/ban", reply_to=7200, name="AdminB")
+    m2.reply_to_message = types.SimpleNamespace(message_id=7200, from_user=user(ADMIN_A, "RyanAdmin"))
+    await rep.ban_cmd(u2, c2)
+    check("admins cannot be banned",
+          not db.is_banned(ADMIN_A) and ADMIN_A not in c2.bot.banned)
+
+    # the group itself and the bot are not members
+    fresh_admin_cache()
+    cg = ctx(args=[str(GROUP), "oops"])
+    ug, _ = group_update(ADMIN_A, text=f"/ban {GROUP} oops", name="RyanAdmin")
+    await rep.ban_cmd(ug, cg)
+    cb = ctx(args=[str(FakeBot.id), "oops"])
+    ub, _ = group_update(ADMIN_A, text=f"/ban {FakeBot.id}", name="RyanAdmin")
+    await rep.ban_cmd(ub, cb)
+    check("the group id and the bot itself can't be banned",
+          not db.is_banned(GROUP) and not db.is_banned(FakeBot.id))
+
+    # members cannot ban
+    fresh_admin_cache()
+    c3 = ctx()
+    u3, m3 = group_update(OTHER, text="/ban", reply_to=7300, name="Bob")
+    m3.reply_to_message = types.SimpleNamespace(message_id=7300, from_user=user(SELLER, "Max"))
+    await rep.ban_cmd(u3, c3)
+    check("members cannot ban anyone",
+          not db.is_banned(SELLER) and m3.deleted)
+
+    # the list, then the undo
+    fresh_admin_cache()
+    c4 = ctx()
+    u4, _ = dm_update(ADMIN_A, "/banned", "RyanAdmin")
+    await rep.banned_cmd(u4, c4)
+    check("/banned lists the ban with its reason",
+          any("scam reports" in t for t in c4.bot.to_chat(ADMIN_A))
+          or any("scam reports" in t for t, _ in u4.message.replies))
+
+    fresh_admin_cache()
+    c5 = ctx(args=[str(SPAMMER)])
+    u5, _ = dm_update(ADMIN_A, f"/unban {SPAMMER}", "RyanAdmin")
+    await rep.unban_cmd(u5, c5)
+    check("/unban lets them back in",
+          not db.is_banned(SPAMMER)
+          and db.get_listing(posted)["status"] == "removed")
+
+
 async def main():
     setup_group()
     await test_claim_sales_and_checkout()
@@ -947,6 +1102,7 @@ async def main():
     await test_wishlist_rep_reports()
     await test_events_and_invites()
     await test_moderation_and_guides()
+    await test_bans()
     await test_security()
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
