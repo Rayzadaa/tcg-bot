@@ -1089,6 +1089,50 @@ async def test_bans():
     c5 = ctx(args=[str(SPAMMER)])
     u5, _ = dm_update(ADMIN_A, f"/unban {SPAMMER}", "RyanAdmin")
     await rep.unban_cmd(u5, c5)
+    # /id — reply to a message, the sender's ID arrives by DM only
+    def reply_msg(from_user=None, sender_chat=None, origin=None, mid=7400):
+        return types.SimpleNamespace(message_id=mid, from_user=from_user,
+                                     sender_chat=sender_chat, forward_origin=origin)
+
+    fresh_admin_cache()
+    ci = ctx()
+    ui, mi = group_update(ADMIN_A, text="/id", reply_to=7400, name="RyanAdmin")
+    mi.reply_to_message = reply_msg(user(5151, "Scammer", username="scam_sg"))
+    await rep.id_cmd(ui, ci)
+    dm = " ".join(ci.bot.to_chat(ADMIN_A))
+    check("/id DMs the admin the sender's ID and a ready /ban line",
+          "<code>5151</code>" in dm and "/ban 5151" in dm and "@scam_sg" in dm)
+    check("/id never shows the ID in the group",
+          all("5151" not in t for t in ci.bot.to_chat(GROUP)) and mi.deleted)
+
+    fresh_admin_cache()
+    cm = ctx()
+    um, mm = group_update(OTHER, text="/id", reply_to=7400, name="Bob")
+    mm.reply_to_message = reply_msg(user(5151, "Scammer"))
+    await rep.id_cmd(um, cm)
+    check("members can't look up IDs",
+          mm.deleted and not any("5151" in t for _, t, *_ in cm.bot.sent))
+
+    fresh_admin_cache()
+    cf = ctx()
+    uf, mf = group_update(ADMIN_A, text="/id", reply_to=7401, name="RyanAdmin")
+    mf.reply_to_message = reply_msg(
+        user(OTHER, "Bob"), mid=7401,
+        origin=types.SimpleNamespace(sender_user=user(6262, "Original Scammer")))
+    await rep.id_cmd(uf, cf)
+    fwd = " ".join(cf.bot.to_chat(ADMIN_A))
+    check("/id on a forward also shows the original author",
+          "<code>6262</code>" in fwd and f"<code>{OTHER}</code>" in fwd)
+
+    fresh_admin_cache()
+    ca = ctx()
+    ua, ma = group_update(ADMIN_A, text="/id", reply_to=7402, name="RyanAdmin")
+    ma.reply_to_message = reply_msg(
+        sender_chat=types.SimpleNamespace(id=GROUP, title="Ryujin TCG"), mid=7402)
+    await rep.id_cmd(ua, ca)
+    check("/id on an anonymous post says there's no member to ban",
+          any("no one to ban" in t for t in ca.bot.to_chat(ADMIN_A)))
+
     check("/unban lets them back in",
           not db.is_banned(SPAMMER)
           and db.get_listing(posted)["status"] == "removed")

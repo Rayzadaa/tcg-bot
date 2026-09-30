@@ -308,7 +308,8 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await dm_or_redirect(
             update, context,
             "To ban someone, <b>reply to their message</b> with /ban &lt;reason&gt; — "
-            "or use /ban &lt;user id&gt; &lt;reason&gt;.\n\n"
+            "or use /ban &lt;user id&gt; &lt;reason&gt; (reply /id to any of their "
+            "messages to get it).\n\n"
             "It removes every listing of theirs, cancels their unpaid invoices and "
             "deletes their messages from the group.",
             parse_mode=ParseMode.HTML,
@@ -434,6 +435,67 @@ async def banned_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+def _id_card(uid, name, username=None) -> str:
+    lines = [f"👤 <b>{esc(name)}</b>" + (f" (@{esc(username)})" if username else ""),
+             f"🆔 <code>{uid}</code>"]
+    if db.is_banned(uid):
+        lines.append("🚫 Already banned — /unban " + str(uid) + " to reverse")
+    else:
+        strikes = db.strikes_count(uid)
+        if strikes:
+            lines.append(f"⚠️ {strikes}/{BAN_AT} strike(s)")
+        lines.append(f"\nTo ban: <code>/ban {uid} reason</code>")
+    return "\n".join(lines)
+
+
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admins: reply to any message to get its sender's Telegram ID, by DM only."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not await is_group_admin(context, user.id):
+        await admin_only_notice(update, context, "Looking up member IDs")
+        return
+
+    reply = msg.reply_to_message
+    if reply is None or reply.message_id == msg.message_thread_id:
+        await dm_or_redirect(
+            update, context,
+            "<b>Reply to someone's message</b> with /id and I'll DM you their ID — "
+            "it works even if they've since left the group.\n\n"
+            f"Your own ID: <code>{user.id}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    cards = []
+    if reply.sender_chat is not None:
+        # anonymous admin or a channel — there is no personal account behind it
+        cards.append(f"📢 That was posted as <b>{esc(reply.sender_chat.title or 'a channel')}</b> "
+                     f"(<code>{reply.sender_chat.id}</code>), not by a member account, "
+                     f"so there's no one to ban.")
+    else:
+        target_id, target_name = await _resolve_target(msg)
+        if target_id is None:
+            cards.append("🤖 That's one of my own posts with no member behind it.")
+        else:
+            username = None
+            if reply.from_user is not None and reply.from_user.id == target_id:
+                username = reply.from_user.username
+            cards.append(_id_card(target_id, target_name, username))
+
+    # a forward's original author, when their privacy settings allow it
+    origin = getattr(reply, "forward_origin", None)
+    original = getattr(origin, "sender_user", None) if origin is not None else None
+    if original is not None and not original.is_bot:
+        cards.append("↪️ <b>Originally sent by</b>\n"
+                     + _id_card(original.id, display_name(original), original.username))
+    elif origin is not None and getattr(origin, "sender_user_name", None):
+        cards.append(f"↪️ Forwarded from {esc(origin.sender_user_name)} — they hide "
+                     f"their account on forwards, so Telegram doesn't share their ID.")
+
+    await dm_or_redirect(update, context, "\n\n".join(cards), parse_mode=ParseMode.HTML)
+
+
 async def block_banned(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Registered first: a banned member gets no further handling anywhere."""
     user = update.effective_user
@@ -464,6 +526,7 @@ def register(application):
     application.add_handler(CommandHandler("ban", ban_cmd))
     application.add_handler(CommandHandler("unban", unban_cmd))
     application.add_handler(CommandHandler("banned", banned_cmd))
+    application.add_handler(CommandHandler("id", id_cmd))
     application.add_handler(CommandHandler("rep", rep_cmd))
     application.add_handler(CommandHandler("strike", strike_cmd))
     application.add_handler(CommandHandler("unstrike", unstrike_cmd))

@@ -101,6 +101,7 @@ ADMIN_HELP = """
 /expiry &lt;days&gt;|off — auto-close stale listings (default 14 days)
 /ban — reply to a member: ban them and remove all their posts
 /unban &lt;id&gt; · /banned — reverse a ban / list bans
+/id — reply to a message: get the sender's ID by DM
 /strike — reply to a member: issue a strike (2 = mute, 3 = ban)
 /unstrike — reply to a member: remove their latest strike
 /digest on|off|now — weekly Sunday summary post
