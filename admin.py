@@ -17,6 +17,7 @@ from helpers import (
     esc,
     is_group_admin,
     mention,
+    posted_as_channel,
     schedule_delete,
     topic_kwargs,
 )
@@ -140,11 +141,21 @@ async def _send_welcome_msg(context, group_id, text, keyboard=None):
     )
 
 
+# both go out in one DM, which Telegram caps at 4096 characters
+WELCOME_MAX, RULES_MAX = 800, 3000
+
+
+def welcome_html(user) -> str:
+    """The admin's welcome is plain text, like the rules: escaped, so a "<3" or
+    "<b>" can't make Telegram reject the message and every new member miss it."""
+    text = db.get_setting("welcome", DEFAULT_WELCOME)[:WELCOME_MAX]
+    return esc(text).replace("{name}", mention(user.id, user.full_name))
+
+
 async def _dm_welcome(context, user) -> bool:
     """DMs the welcome text + rules. False if the user never started the bot."""
-    name = mention(user.id, user.full_name)
-    welcome = db.get_setting("welcome", DEFAULT_WELCOME).replace("{name}", name)
-    rules = db.get_setting("rules", DEFAULT_RULES)
+    welcome = welcome_html(user)
+    rules = db.get_setting("rules", DEFAULT_RULES)[:RULES_MAX]
     try:
         await context.bot.send_message(
             user.id,
@@ -228,9 +239,8 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         schedule_delete(context, query.message, delay=300)
     else:
-        welcome = db.get_setting("welcome", DEFAULT_WELCOME)
         await query.edit_message_text(
-            welcome.replace("{name}", name) +
+            welcome_html(query.from_user) +
             f"\n\n💡 Tap @{context.bot.username}, press <b>Start</b>, then send /help "
             f"to get the rules &amp; guide by DM.",
             parse_mode=ParseMode.HTML,
@@ -255,6 +265,12 @@ async def setrules_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         await update.message.reply_text("Usage: /setrules <the rules text>")
         return
+    if len(text) > RULES_MAX:
+        await update.message.reply_text(
+            f"That's {len(text)} characters — please keep the rules under {RULES_MAX} "
+            f"so they fit in one message with the welcome."
+        )
+        return
     db.set_setting("rules", text)
     await update.message.reply_text("Rules updated ✅")
 
@@ -267,6 +283,12 @@ async def setwelcome_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         await update.message.reply_text(
             "Usage: /setwelcome <text>  — use {name} where the member's name should go."
+        )
+        return
+    if len(text) > WELCOME_MAX:
+        await update.message.reply_text(
+            f"That's {len(text)} characters — please keep the welcome under "
+            f"{WELCOME_MAX}; the rules are sent along with it."
         )
         return
     db.set_setting("welcome", text)
@@ -432,6 +454,12 @@ async def adminonly_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     # anonymous admins post as the group itself — always allowed
     if msg.sender_chat is not None and msg.sender_chat.id == group_id:
+        return
+    if posted_as_channel(msg, group_id):
+        try:
+            await msg.delete()  # a channel identity is never an admin
+        except Exception:
+            pass
         return
     if msg.from_user is None or msg.from_user.is_bot:
         return

@@ -63,7 +63,7 @@ events with RSVP + reminders, and group admin tools.
 | `/editevent <id>` | admins | DM | edit title/time/location/details; group post updates, time changes are announced |
 | `/cancelevent <id>` | admins | anywhere | cancel an event |
 | `/rules` | anyone | anywhere | show rules (answered by DM from the group) |
-| `/setrules <text>`, `/setwelcome <text>` | admins | anywhere | customise texts (`{name}` = new member) |
+| `/setrules <text>`, `/setwelcome <text>` | admins | anywhere | customise texts as plain text (`{name}` = new member); welcome up to 800 characters, rules up to 3000 so both fit in one DM |
 | `/verify on\|off` | admins | anywhere | new members must tap a button before chatting |
 | — new-member welcome | — | — | welcome text + rules are DM'd to joiners; if they never started the bot, a short self-deleting pointer is posted in the group instead |
 | `/antilink on\|off` | admins | anywhere | auto-delete Telegram invite links from non-admins |
@@ -92,6 +92,13 @@ auto-saves it as a numbered listing and replies with a "Mark as sold" button, so
 posts show up in `/search` and `/listings` too. Short replies/chatter are ignored.
 Turn this off with `/autolist off`. The daily post limit applies to direct posts as
 well — a member's second post within 24 h is deleted with a self-deleting reminder.
+
+**Editing a post edits its listing.** Fix a typo or change the price in your topic
+post (or an admin edits a claim-sale caption) and the listing follows — no
+duplicate, no daily-limit strike. A claim-sale card that's already paid for stays
+as it was, a claimed one notifies its buyer, and a caption swapped for "SOLD" keeps
+the card's price. Edits never re-claim or re-offer, and edited commands are ignored.
+Posts made *as a channel* are removed from marketplace and locked topics.
 
 ### Claim sales (claimsales topic)
 

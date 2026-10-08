@@ -175,7 +175,7 @@ def dm_update(uid, text="/x", name="Member", photo=False):
     m.delete, m.reply_text = delete, reply_text
     return types.SimpleNamespace(
         effective_chat=types.SimpleNamespace(id=uid, type="private"),
-        effective_user=u, effective_message=m, message=m), m
+        effective_user=u, effective_message=m, message=m, edited_message=None), m
 
 
 def group_update(uid, text="/x", thread=CLAIM_TOPIC, reply_to=None, name="Member",
@@ -200,7 +200,7 @@ def group_update(uid, text="/x", thread=CLAIM_TOPIC, reply_to=None, name="Member
     m.delete, m.reply_text = delete, reply_text
     return types.SimpleNamespace(
         effective_chat=types.SimpleNamespace(id=GROUP, type="supergroup"),
-        effective_user=u, effective_message=m, message=m), m
+        effective_user=u, effective_message=m, message=m, edited_message=None), m
 
 
 async def tap(handler, c, uid, data, name="Member"):
@@ -927,6 +927,21 @@ async def test_security():
         os.environ.clear()
         os.environ.update(_saved)
         _sys.modules.pop("bot", None)
+
+    # an admin's welcome text is plain text: "<3" must not break every welcome DM
+    db.set_setting("welcome", "Hi {name} <3 read the rules & have fun")
+    newbie = user(3030, "Newbie <x>")
+    html_out = admin.welcome_html(newbie)
+    check("a '<3' in the welcome text can't break the welcome message",
+          "&lt;3" in html_out and "&amp;" in html_out
+          and 'href="tg://user?id=3030">Newbie &lt;x&gt;</a>' in html_out)
+    fresh_admin_cache()
+    cw = ctx()
+    uw, _ = dm_update(ADMIN_A, "/setwelcome " + "x" * (admin.WELCOME_MAX + 1), "RyanAdmin")
+    await admin.setwelcome_cmd(uw, cw)
+    check("an oversized welcome is refused so welcome + rules fit one message",
+          db.get_setting("welcome").startswith("Hi {name}"))
+    db.set_setting("welcome", admin.DEFAULT_WELCOME)
 
     # claims are atomic — only one buyer can win the same card
     hot = db.add_listing(GROUP, "Admin Team", "sell", "Hot Slab", "PSA 10", "S$500",

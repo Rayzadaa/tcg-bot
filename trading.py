@@ -24,6 +24,7 @@ from helpers import (
     group_cleanup_note,
     is_group_admin,
     mention,
+    posted_as_channel,
     require_setup,
     schedule_delete,
     start_chat_markup,
@@ -430,10 +431,26 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     # admins posting with "Remain anonymous" show up as the group itself
     is_anon_admin = msg.sender_chat is not None and msg.sender_chat.id == group_id
-    if msg.from_user is None or (msg.from_user.is_bot and not is_anon_admin):
-        return
     kind = _topic_kind(msg.message_thread_id)
     if kind is None:
+        return
+    if posted_as_channel(msg, group_id):
+        # a channel identity has no member behind it: no claims-only, no daily
+        # limit, no rep, nothing to ban — so it doesn't get to trade here
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        if update.edited_message is None:
+            warn = await context.bot.send_message(
+                group_id,
+                "📢 Posts made <b>as a channel</b> are removed here — please post as "
+                "yourself so buyers know who they're dealing with.",
+                parse_mode=ParseMode.HTML, message_thread_id=msg.message_thread_id,
+            )
+            schedule_delete(context, warn)
+        return
+    if msg.from_user is None or (msg.from_user.is_bot and not is_anon_admin):
         return
 
     text = (msg.text or msg.caption or "").strip()
@@ -442,9 +459,13 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         msg.reply_to_message and msg.reply_to_message.message_id != msg.message_thread_id
     )
 
+    # Telegram re-sends a message every time it's edited
+    edited = update.edited_message is not None
+
     # "claim" replies in the claim-sales topic (from real members, not anonymous admins)
     if kind == "claimsales" and is_reply and not is_anon_admin and text.lower().startswith("claim"):
-        await _handle_claim(context, msg)
+        if not edited:  # the original reply already won or lost — an edit never re-claims
+            await _handle_claim(context, msg)
         return
 
     user_is_admin = is_anon_admin or await is_group_admin(context, msg.from_user.id)
@@ -463,6 +484,11 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             await msg.delete()
         except Exception:
             pass  # needs delete permission
+        return
+
+    if edited:
+        if not is_reply:
+            await _apply_post_edit(context, msg, text, kind, is_anon_admin)
         return
 
     # auto-capture top-level posts as listings
@@ -562,6 +588,44 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await wants.notify_matches(context, [db.get_listing(listing_id)], msg.message_id)
     except Exception:
         pass
+
+
+async def _apply_post_edit(context, msg, text, kind, is_anon_admin):
+    """A topic post that's already a listing was edited: the listing follows it.
+    An edit only ever updates what's there — it never creates a listing, counts
+    toward the daily limit, or gets the post deleted (that's how fixing a typo
+    used to cost members their post, and admins a duplicate card)."""
+    rows = [r for r in db.listings_by_message(msg.message_id)
+            if r["source_message_id"] == msg.message_id]
+    if len(rows) != 1 or not text:
+        return  # never captured (chatter, rejected, bundle) — nothing to follow
+    listing = rows[0]
+    if looks_like_address(text):
+        return  # never copy shipping details into a public listing
+
+    parsed = parse_listing_fields(text)
+    if kind == "claimsales" and db.get_setting("claimtemplate", "on") == "on":
+        if parsed is None or not parsed[2]:
+            return  # e.g. caption swapped for "SOLD" — keep the card's price as it was
+    if parsed:
+        card, details, price = parsed
+    else:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        card = lines[0][:80]
+        details = " ".join(lines[1:])[:200] if len(lines) > 1 else "see post"
+        price = listing["price_or_want"]
+    if (card, details, price) == (listing["card"], listing["details"],
+                                  listing["price_or_want"]):
+        return
+
+    editor = db.get_group_id() if is_anon_admin else msg.from_user.id
+    if await _may_edit(context, listing, editor, as_team=is_anon_admin):
+        return  # sold, paid for, or claimed by a member — the listing stays put
+    db.update_listing_fields(listing["id"], card=card, details=details,
+                             price_or_want=price)
+    listing = db.get_listing(listing["id"])
+    await refresh_group_post(context, listing)
+    await after_shop_edit(context, listing, "price")
 
 
 async def claimtemplate_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -906,16 +970,19 @@ def is_shop_listing(listing) -> bool:
     return bool(listing["shop"]) or is_anon_listing(listing)
 
 
-async def _may_edit(context, listing, user_id) -> str | None:
-    """None if the user may edit, else the reason they can't."""
+async def _may_edit(context, listing, user_id, as_team=False) -> str | None:
+    """None if the user may edit, else the reason they can't. as_team: the
+    edit comes from an anonymous admin, i.e. the admin team itself."""
     if listing is None:
         return "Listing not found."
     is_owner = listing["user_id"] == user_id
     # claim-sales stock belongs to the whole admin team, however it was posted
-    is_shop_admin = is_shop_listing(listing) and await is_group_admin(context, user_id)
+    is_shop_admin = is_shop_listing(listing) and (
+        as_team or await is_group_admin(context, user_id)
+    )
     if not is_owner and not is_shop_admin:
         return "That's not your listing."
-    if listing["status"] == "closed":
+    if listing["status"] in ("closed", "removed"):
         return f"Listing #{listing['id']} is already closed."
     if listing["status"] == "claimed":
         if not is_shop_admin:
@@ -1138,9 +1205,10 @@ async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Listing not found.", show_alert=True)
         return
     is_owner = listing["user_id"] == query.from_user.id
-    # anonymous admin listings belong to the whole admin team
+    # claim-sales stock belongs to the whole admin team, however it was posted
+    # (the same rule as editing it — /stock offers both buttons to every admin)
     if not is_owner and not (
-        is_anon_listing(listing) and await is_group_admin(context, query.from_user.id)
+        is_shop_listing(listing) and await is_group_admin(context, query.from_user.id)
     ):
         await query.answer("That's not your listing.", show_alert=True)
         return
@@ -1157,6 +1225,7 @@ async def close_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _edit_group_post_done(context, listing)
 
     # If the button was clicked somewhere else (e.g. /mylistings in DM), update that too.
+    group_id = db.get_group_id()
     if query.message and (
         query.message.chat_id != group_id or query.message.message_id != listing["message_id"]
     ):

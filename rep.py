@@ -77,6 +77,12 @@ async def buyer_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if listing is None:
         await query.answer("Listing not found.", show_alert=True)
         return
+    # the same conditions the button is drawn under (trading._closed_markup) —
+    # button data can be sent without the button, so they're checked again here
+    if (listing["status"] != "closed" or listing["claimed_by"]
+            or not listing["user_id"] or listing["user_id"] < 0):
+        await query.answer("There's no finished sale to confirm here.", show_alert=True)
+        return
     buyer = query.from_user
     if buyer.id == listing["user_id"]:
         await query.answer("That's your own listing 😄", show_alert=True)

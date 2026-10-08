@@ -12,7 +12,14 @@ import telegram
 from telegram import Update
 from telegram.constants import ParseMode
 from telegram.error import Conflict
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from datetime import time as dtime
 
@@ -160,6 +167,20 @@ async def version_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def ignore_edits(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Telegram re-sends a message every time it's edited, and by default every
+    handler treats that as a brand-new message. An edited command ran twice, and
+    an edited answer mid-/sell was taken as the answer to the NEXT question.
+    Group posts still get through: the link filter must see edited-in links, and
+    a listing follows its post's edits (trading.marketplace_message)."""
+    raise ApplicationHandlerStop
+
+
+EDITS_TO_IGNORE = filters.UpdateType.EDITED_MESSAGE & (
+    filters.ChatType.PRIVATE | filters.COMMAND
+)
+
+
 async def unknown_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """DM-only, registered last: fires when no other handler knew the command."""
     await update.message.reply_text(
@@ -253,6 +274,30 @@ async def post_init(application: Application):
     logging.info("Reminders, listing expiry, payment reminders and digest scheduled.")
 
 
+def register_all(application):
+    """Every handler, in production order — the dispatch tests build from this too."""
+    # group=-2: before everything, the ban check included
+    application.add_handler(MessageHandler(EDITS_TO_IGNORE, ignore_edits), group=-2)
+    application.add_handler(CommandHandler(["start", "help"], start_cmd))
+    application.add_handler(CommandHandler("version", version_cmd))
+    trading.register(application)
+    events.register(application)
+    giveaway.register(application)
+    guides.register(application)
+    report.register(application)
+    rep.register(application)
+    wants.register(application)
+    digest.register(application)
+    invites.register(application)
+    offers.register(application)
+    shop.register(application)  # after trading so /sell photo steps keep priority
+    admin.register(application)
+    # keep this last in group 0: it only fires when nothing above matched
+    application.add_handler(
+        MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, unknown_cmd)
+    )
+
+
 def main():
     config.init()
     db.init_db()
@@ -274,26 +319,9 @@ def main():
         .build()
     )
 
-    application.add_handler(CommandHandler(["start", "help"], start_cmd))
-    application.add_handler(CommandHandler("version", version_cmd))
+    register_all(application)
     application.add_error_handler(on_error)
     logging.info("RyujinBot starting, build %s", BUILD)
-    trading.register(application)
-    events.register(application)
-    giveaway.register(application)
-    guides.register(application)
-    report.register(application)
-    rep.register(application)
-    wants.register(application)
-    digest.register(application)
-    invites.register(application)
-    offers.register(application)
-    shop.register(application)  # after trading so /sell photo steps keep priority
-    admin.register(application)
-    # keep this last in group 0: it only fires when nothing above matched
-    application.add_handler(
-        MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, unknown_cmd)
-    )
 
     print("Bot is running. Press Ctrl+C to stop.")
     application.run_polling(allowed_updates=Update.ALL_TYPES)

@@ -60,6 +60,16 @@ def esc(text: str) -> str:
     return html.escape(text or "")
 
 
+def posted_as_channel(msg, group_id) -> bool:
+    """A member speaking 'as' one of their channels. Telegram sends those from
+    its Channel_Bot account, so anything that skips bot senders let them
+    through. Not the group's own anonymous admins (sender_chat is the group),
+    and not the linked channel's automatic forwards."""
+    chat = msg.sender_chat
+    return (chat is not None and chat.id != group_id
+            and not getattr(msg, "is_automatic_forward", False))
+
+
 async def get_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> frozenset:
     group_id = db.get_group_id()
     if group_id is None:

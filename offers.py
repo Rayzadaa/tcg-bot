@@ -285,6 +285,7 @@ async def text_offer_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     group_id = db.get_group_id()
     if (
         msg is None or group_id is None or update.effective_chat.id != group_id
+        or update.edited_message is not None  # the offer was made when first sent
         or msg.from_user is None or msg.from_user.is_bot
         or msg.reply_to_message is None
         or msg.reply_to_message.message_id == msg.message_thread_id

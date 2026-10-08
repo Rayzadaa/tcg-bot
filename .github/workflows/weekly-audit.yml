@@ -26,6 +26,14 @@ jobs:
       - name: Run the feature + security self test
         run: python selftest.py
 
+      - name: Run the real-dispatch test (edits, forged buttons, channel posts)
+        run: python dispatchtest.py
+
+      - name: No undefined names (the class of bug that crashed Mark as sold)
+        run: |
+          pip install pyflakes
+          python -m pyflakes *.py | grep -E "undefined name|referenced before assignment" && exit 1 || echo "no undefined names"
+
       - name: Check every module imports cleanly
         env:
           BOT_TOKEN: "0:ci"
