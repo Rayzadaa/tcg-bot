@@ -470,6 +470,18 @@ async def test_member_listings():
     await trading.expiry_job(c)
     check("stale listing expires", db.get_listing(lid)["status"] == "closed")
 
+    # claim-sales stock posted under an admin's own name never expires
+    stock = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Old Slab", "PSA 10", "S$300",
+                           None, shop=1)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE listings SET created_at = datetime('now','-60 days') "
+                     "WHERE id = ?", (stock,))
+    c = ctx()
+    await trading.expiry_job(c)
+    check("claim-sales stock is exempt from auto-expiry",
+          db.get_listing(stock)["status"] == "open" and not c.bot.to_chat(ADMIN_A))
+    db.close_listing(stock)
+
 
 async def test_wishlist_rep_reports():
     section("Wishlist, reputation, strikes, reports")

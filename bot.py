@@ -105,7 +105,7 @@ ADMIN_HELP = """
 /claimsonly on|off — claim sales topic: admins post, members only reply claim
 /adminonly — send inside a topic to lock it to admins (members' posts removed)
 /postlimit on|off — one WTS/WTB/trade post per member per day
-/expiry &lt;days&gt;|off — auto-close stale listings (default 14 days)
+/expiry &lt;days&gt;|off — auto-close stale member listings (default 14 days; claim-sales stock never expires)
 /ban — reply to a member: ban them and remove all their posts
 /unban &lt;id&gt; · /banned — reverse a ban / list bans
 /id — reply to a message: get the sender's ID by DM

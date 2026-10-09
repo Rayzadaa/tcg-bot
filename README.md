@@ -52,7 +52,7 @@ events with RSVP + reminders, and group admin tools.
 | `/strike`, `/unstrike` | admins | reply in group | strike a member — 2 strikes = 7-day mute, 3 = ban, announced publicly |
 | `/ban [reason]`, `/unban <id>`, `/banned` | admins | reply in group, or `/ban <id>` | ban a member: deletes their listings' group posts, removes the listings from search, cancels unpaid invoices, withdraws offers, releases their unpaid claims, voids invite credits, and revokes their messages. A card they already **paid** for stays held for them, so nothing is sold twice — the admin is told to post it or refund. Afterwards neither their messages nor their button taps reach the bot |
 | `/id` | admins | reply to any message | DMs you the sender's Telegram ID (plus strikes/ban status and a ready-to-copy `/ban <id>`); works after they've left the group, and on forwards shows the original author when their privacy allows. Nothing is shown in the group |
-| `/expiry <days>\|off` | admins | anywhere | listings auto-close after N days (default 14) with a renew reminder DM |
+| `/expiry <days>\|off` | admins | anywhere | member listings auto-close after N days (default 14) with a renew reminder DM; claim-sales stock never expires |
 | `/digest on\|off\|now` | admins | anywhere | weekly Sunday 10:00 digest of listings, events & giveaways |
 | `/mylink [new]` | anyone | DM | personal invite link (bot needs "Invite users via link"); joins through it are credited to that member |
 | `/invites`, `/leaderboard` | anyone | anywhere | invite contest: your score & rank, top 10 inviters (by DM) |

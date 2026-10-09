@@ -389,10 +389,11 @@ _AGE = "julianday('now') - julianday(COALESCE(renewed_at, created_at))"
 
 def listings_needing_expiry_warning(days: int):
     """Open member listings inside the final day before expiry, not yet warned.
-    Bounded above so a long-stale listing isn't warned and expired in one run."""
+    Bounded above so a long-stale listing isn't warned and expired in one run.
+    Claim-sales stock (shop = 1) never expires — the admin team curates it."""
     with get_conn() as conn:
         return conn.execute(
-            f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 "
+            f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 AND shop = 0 "
             f"AND expire_warned = 0 AND {_AGE} >= ? AND {_AGE} < ?",
             (days - 1, days),
         ).fetchall()
@@ -401,7 +402,8 @@ def listings_needing_expiry_warning(days: int):
 def listings_to_expire(days: int):
     with get_conn() as conn:
         return conn.execute(
-            f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 AND {_AGE} >= ?",
+            f"SELECT * FROM listings WHERE status = 'open' AND user_id > 0 AND shop = 0 "
+            f"AND {_AGE} >= ?",
             (days,),
         ).fetchall()
 

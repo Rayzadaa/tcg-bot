@@ -353,7 +353,7 @@ async def expiry_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db.set_setting("expiry_days", arg)
         await update.message.reply_text(
             f"Listings now auto-close after {arg} days (sellers get a renewal "
-            f"reminder a day before) ✅"
+            f"reminder a day before). Claim-sales stock never expires ✅"
         )
     else:
         current = db.get_setting("expiry_days", "14")
