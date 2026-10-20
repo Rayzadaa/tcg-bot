@@ -5,9 +5,12 @@ from telegram.ext import CommandHandler, ContextTypes
 
 import db
 from helpers import (
+    LISTINGS_CLOSED,
     admin_only_notice,
     dm_or_redirect,
+    invite_contest_on,
     is_group_admin,
+    member_listings_on,
     require_setup,
     topic_kwargs,
 )
@@ -150,24 +153,62 @@ GUIDE_ALIASES = {
     "giveaway": "giveaway", "giveaways": "giveaway",
 }
 
-GUIDE_MENU = (
-    "📚 <b>Topic guides</b> — send one of these to read it:\n"
-    "/guide wts — selling cards (WTS)\n"
-    "/guide wtb — looking to buy (WTB)\n"
-    "/guide trade — trading cards\n"
-    "/guide claimsales — buying from admin claim sales\n"
-    "/guide events — events &amp; RSVPs\n"
-    "/guide giveaway — giveaways"
+MEMBER_LISTING_GUIDES = ("sell", "buy", "trade")
+
+# the welcome guide once member listings are retired: claim sales only
+WELCOME_CLAIMS_ONLY = (
+    "👋 <b>WELCOME TO THE GROUP!</b>\n\n"
+    "We're a Pokémon TCG community — claim sales, meetups and giveaways.\n\n"
+    "<b>Getting started</b>\n"
+    "• Read the group /rules first.\n"
+    "• Message me privately ({bot} → press <b>Start</b>) so I can DM you.\n\n"
+    "<b>Where things happen</b>\n"
+    "• 🃏 <b>Claim Sales</b> — reply <b>claim</b> on a post to buy, or "
+    "<b>Offer 60</b> to negotiate\n"
+    "• 📅 <b>Announcement</b> — events &amp; meetups (tap RSVP!)\n"
+    "• 🎁 <b>Giveaway</b> — free stuff, tap Join\n\n"
+    "<b>Handy bot commands</b>\n"
+    "• /want charizard — DM alert when a matching card goes up\n"
+    "• /listings — cards on sale right now\n"
+    "• /events — upcoming meetups\n"
+    "• /guide — how each topic works\n\n"
+    "Happy collecting! 🎉"
 )
+
+
+def retired(key: str) -> bool:
+    return ((key in MEMBER_LISTING_GUIDES and not member_listings_on())
+            or (key == "invites" and not invite_contest_on()))
+
+
+def guide_text(key: str, bot_username: str) -> str:
+    text = GUIDES[key]
+    if key == "welcome" and not member_listings_on():
+        text = WELCOME_CLAIMS_ONLY
+    return text.replace("{bot}", f"@{bot_username}")
+
+
+def guide_menu() -> str:
+    lines = ["📚 <b>Topic guides</b> — send one of these to read it:"]
+    if member_listings_on():
+        lines += ["/guide wts — selling cards (WTS)",
+                  "/guide wtb — looking to buy (WTB)",
+                  "/guide trade — trading cards"]
+    lines += ["/guide claimsales — buying from admin claim sales",
+              "/guide events — events &amp; RSVPs",
+              "/guide giveaway — giveaways"]
+    return "\n".join(lines)
 
 
 async def guide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/guide [wts|wtb|trade|claimsales|events|giveaway] — the how-to guide, by DM."""
     key = GUIDE_ALIASES.get(context.args[0].lower()) if context.args else None
     if key is None:
-        text = GUIDE_MENU
+        text = guide_menu()
+    elif retired(key):
+        text = LISTINGS_CLOSED
     else:
-        text = GUIDES[key].replace("{bot}", f"@{context.bot.username}")
+        text = guide_text(key, context.bot.username)
     await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
 
 
@@ -184,12 +225,13 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     fresh = "new" in args
     args = [a for a in args if a != "new"]
 
-    keys = list(GUIDES)
+    keys = [k for k in GUIDES if not retired(k)]
     if args:
         key = args[0]
-        if key not in GUIDES:
+        if key not in GUIDES or retired(key):
             await update.message.reply_text(
-                "Unknown guide. Options: " + ", ".join(GUIDES)
+                "Unknown or retired guide. Options: "
+                + ", ".join(k for k in GUIDES if not retired(k))
             )
             return
         keys = [key]
@@ -200,7 +242,7 @@ async def postguides_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not kwargs:
             skipped.append(key)
             continue
-        text = GUIDES[key].replace("{bot}", f"@{context.bot.username}")
+        text = guide_text(key, context.bot.username)
 
         # edit the guide already pinned in that topic instead of posting again
         existing = db.get_setting(f"guide_msg_{key}")

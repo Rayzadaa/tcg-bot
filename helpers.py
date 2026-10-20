@@ -60,6 +60,28 @@ def esc(text: str) -> str:
     return html.escape(text or "")
 
 
+def member_listings_on() -> bool:
+    """Member WTS/WTB/trade listings — /memberlistings off makes it claim sales only."""
+    return db.get_setting("memberlistings", "on") == "on"
+
+
+def invite_contest_on() -> bool:
+    """The invite contest — /invitecontest off retires it (joins keep being recorded)."""
+    return db.get_setting("invitecontest", "on") == "on"
+
+
+LISTINGS_CLOSED = (
+    "🃏 <b>Member listings are closed</b> — WTS, WTB and trades have been retired, "
+    "and the group is claim sales only now.\n\n"
+    "To buy, reply <b>claim</b> to a card in the Claim Sales topic. Hunting for "
+    "something? /want &lt;card&gt; and I'll DM you when one is posted."
+)
+CONTEST_ENDED = (
+    "🏁 <b>The invite contest has ended</b> — thank you to everyone who brought "
+    "friends into the group! 🙌"
+)
+
+
 def posted_as_channel(msg, group_id) -> bool:
     """A member speaking 'as' one of their channels. Telegram sends those from
     its Channel_Bot account, so anything that skips bot senders let them

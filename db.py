@@ -872,6 +872,26 @@ def user_listings_all(user_id: int):
         ).fetchall()
 
 
+def archive_member_listings() -> int:
+    """Retiring member listings: every open member card leaves /search, /listings
+    and the digest, and offers still waiting on them are withdrawn. Claimed ones
+    are deals in progress, so they're left for the two members to finish."""
+    with get_conn() as conn:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM listings WHERE status = 'open' AND shop = 0 AND user_id > 0"
+        ).fetchall()]
+        if not ids:
+            return 0
+        holes = ",".join("?" * len(ids))
+        conn.execute(f"UPDATE listings SET status = 'removed' WHERE id IN ({holes})", ids)
+        conn.execute(
+            f"UPDATE offers SET status = 'withdrawn' WHERE listing_id IN ({holes}) "
+            f"AND status IN ('pending', 'countered')",
+            ids,
+        )
+    return len(ids)
+
+
 def paid_listing_ids(user_id: int) -> set:
     """Listings this member has already paid for — never put those back on sale."""
     paid = set()

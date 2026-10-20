@@ -16,6 +16,7 @@ from helpers import (
     dm_or_redirect,
     esc,
     is_group_admin,
+    member_listings_on,
     mention,
     posted_as_channel,
     schedule_delete,
@@ -36,8 +37,8 @@ TOPIC_KEYS = {
 
 DEFAULT_WELCOME = (
     "Welcome to the group, {name}! 🎉\n"
-    "Send /rules to see the group rules, and message me privately to "
-    "post cards for sale or trade."
+    "Send /rules to see the group rules, and message me privately — "
+    "/help shows everything I can do."
 )
 DEFAULT_RULES = (
     "1. Be respectful.\n"
@@ -66,8 +67,10 @@ async def setup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db.set_setting("owner_id", update.effective_user.id)
     await update.message.reply_text(
         "✅ This group is now linked!\n\n"
-        "Members can message me privately to use /sell and /trade.\n"
-        "Admins can use /newevent, /setrules, /setwelcome, /verify on, /antilink on.\n\n"
+        + ("Members can message me privately to use /sell and /trade.\n"
+           if member_listings_on() else
+           "Members can message me privately for claim-sales checkout.\n")
+        + "Admins can use /newevent, /setrules, /setwelcome, /verify on, /antilink on.\n\n"
         "Tip: make me a group admin so I can pin events, verify new members, "
         "and remove spam."
     )

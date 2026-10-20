@@ -29,12 +29,30 @@ events with RSVP + reminders, and group admin tools.
    - Promote it to **admin** (lets it pin events, verify members, delete spam)
    - Send `/setup` in the group (you must be a group admin)
 
+## Claim sales only (retiring features)
+
+Two switches turn the group into a claim-sales shop without deleting anything:
+
+- **`/memberlistings off`** — retires member WTS/WTB/trades. Open member listings
+  are archived silently (out of `/search`, `/listings` and the digest; pending
+  offers on them withdrawn); deals already claimed are left to finish. `/sell`,
+  `/buy` and `/trade` reply that member listings are closed, the WTS/WTB/Trade topic
+  assignments are cleared so those topics can be deleted, and `/help`, `/guide`
+  and the welcome guide stop mentioning them.
+- **`/invitecontest off`** — retires the invite contest. `/mylink`, `/invites` and
+  `/leaderboard` say the contest has ended, leaderboard/winner posts stop, and the
+  leaderboard topic assignment is cleared. Joins through existing personal links
+  are still recorded quietly, so a future season can pick them up.
+
+Both come back with `on` (`/memberlistings on` then `/settopic` the new topics;
+`/invitecontest on` then `/resetinvites` for a fresh season).
+
 ## Commands
 
 | Command | Who | Where | What |
 |---|---|---|---|
 | `/help`, `/start` | anyone | anywhere | the guide, by DM; in the group the command is auto-deleted (admins see extra commands) |
-| `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, up to 10 cards in one post; in the group the command is auto-deleted with a DM hint |
+| `/sell`, `/trade`, `/buy` | anyone | DM the bot | guided flow, up to 10 cards in one post; in the group the command is auto-deleted with a DM hint. Off with `/memberlistings off` |
 | `/mylistings`, `/editlisting <id>` | anyone | anywhere | your listings by DM: ✏️ edit card/details/price (group post re-renders) or mark sold; claimed items must be reopened first |
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings (answered by DM from the group) |
 | `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
@@ -55,7 +73,7 @@ events with RSVP + reminders, and group admin tools.
 | `/expiry <days>\|off` | admins | anywhere | member listings auto-close after N days (default 14) with a renew reminder DM; claim-sales stock never expires |
 | `/digest on\|off\|now` | admins | anywhere | weekly Sunday 10:00 digest of listings, events & giveaways |
 | `/mylink [new]` | anyone | DM | personal invite link (bot needs "Invite users via link"); joins through it are credited to that member |
-| `/invites`, `/leaderboard` | anyone | anywhere | invite contest: your score & rank, top 10 inviters (by DM) |
+| `/invites`, `/leaderboard` | anyone | anywhere | invite contest: your score & rank, top 10 inviters (by DM). Off with `/invitecontest off` |
 | `/invitewinner [n] [prize]`, `/resetinvites` | admins | anywhere | announce the top inviters in the invites topic; start a new contest season |
 | `/postleaderboard` | admins | anywhere | post & pin the leaderboard in the invites topic; re-running edits it in place |
 | `/events` | anyone | anywhere | upcoming events with RSVP counts (answered by DM from the group) |

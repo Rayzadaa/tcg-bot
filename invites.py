@@ -30,11 +30,13 @@ from telegram.ext import (
 
 import db
 from helpers import (
+    CONTEST_ENDED,
     admin_only_notice,
     display_name,
     dm_or_redirect,
     esc,
     group_cleanup_note,
+    invite_contest_on,
     is_group_admin,
     local_time_label,
     mention,
@@ -129,7 +131,9 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "invite credit: %s -> inviter %s",
             member.id, getattr(inviter, "id", None),
         )
-        if _credit(member, inviter):
+        # credits keep being recorded so a later season can pick them up, but
+        # nobody is told about a contest that's been retired
+        if _credit(member, inviter) and invite_contest_on():
             try:
                 await context.bot.send_message(
                     inviter.id,
@@ -148,6 +152,9 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def mylink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Gives the member their own invite link; joins through it score for them."""
+    if not invite_contest_on():
+        await dm_or_redirect(update, context, CONTEST_ENDED, parse_mode=ParseMode.HTML)
+        return
     user = update.effective_user
     if update.effective_chat.type != "private":
         # a personal link must never be posted publicly — anyone could reuse it
@@ -209,6 +216,9 @@ async def mylink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------- member commands ----------
 
 async def invites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not invite_contest_on():
+        await dm_or_redirect(update, context, CONTEST_ENDED, parse_mode=ParseMode.HTML)
+        return
     user = update.effective_user
     start = season_start()
     count = db.invite_count(user.id, start)
@@ -233,6 +243,9 @@ async def invites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def leaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not invite_contest_on():
+        await dm_or_redirect(update, context, CONTEST_ENDED, parse_mode=ParseMode.HTML)
+        return
     rows = db.invite_leaderboard(10, season_start())
     if not rows:
         await dm_or_redirect(
@@ -258,6 +271,10 @@ async def invitewinner_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Announces the current top inviter(s) in the group as prize winners."""
     if not await is_group_admin(context, update.effective_user.id):
         await admin_only_notice(update, context, "Announcing contest winners")
+        return
+    if not invite_contest_on():
+        await dm_or_redirect(update, context,
+                             "The invite contest is retired — /invitecontest on to restart it.")
         return
     group_id = db.get_group_id()
     if group_id is None:
@@ -307,7 +324,11 @@ def leaderboard_post_text() -> str:
 async def postleaderboard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Posts the leaderboard in the invites topic, then edits it in place."""
     if not await is_group_admin(context, update.effective_user.id):
-        await admin_only_notice(update, context, "Resetting the invite season")
+        await admin_only_notice(update, context, "Posting the leaderboard")
+        return
+    if not invite_contest_on():
+        await dm_or_redirect(update, context,
+                             "The invite contest is retired — /invitecontest on to restart it.")
         return
     group_id = db.get_group_id()
     if group_id is None:
@@ -466,7 +487,36 @@ async def resetinvites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def invitecontest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/invitecontest off — retire the invite contest and its leaderboard topic."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Turning the invite contest on or off")
+        return
+    arg = context.args[0].lower() if context.args else ""
+    if arg == "off":
+        db.set_setting("invitecontest", "off")
+        for key in ("topic_invites", "leaderboard_msg", "guide_msg_invites"):
+            db.set_setting(key, "")  # that topic is being deleted
+        text = (
+            "🏁 <b>Invite contest retired.</b>\n\n"
+            "• /mylink, /invites and /leaderboard now tell members the contest has ended.\n"
+            "• Leaderboard and winner posts are off, and the leaderboard topic "
+            "assignment is cleared, so you can delete that topic.\n"
+            "• Joins through personal links are still recorded quietly.\n\n"
+            "Restart anytime: /invitecontest on (and /resetinvites for a fresh season)."
+        )
+    elif arg == "on":
+        db.set_setting("invitecontest", "on")
+        text = ("✅ The invite contest is back on. Leaderboard posts go to the Giveaway "
+                "topic unless you /settopic invites somewhere else.")
+    else:
+        state = "on" if invite_contest_on() else "retired"
+        text = f"The invite contest is {state}. Usage: /invitecontest on|off"
+    await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
+
+
 def register(application):
+    application.add_handler(CommandHandler("invitecontest", invitecontest_cmd))
     application.add_handler(CommandHandler(["mylink", "invitelink"], mylink_cmd))
     application.add_handler(CommandHandler("invites", invites_cmd))
     application.add_handler(CommandHandler(["leaderboard", "topinviters"], leaderboard_cmd))

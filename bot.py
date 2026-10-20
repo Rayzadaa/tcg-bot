@@ -37,36 +37,48 @@ import report
 import shop
 import trading
 import wants
-from helpers import dm_or_redirect, esc, is_group_admin
+from helpers import (
+    dm_or_redirect,
+    esc,
+    invite_contest_on,
+    is_group_admin,
+    member_listings_on,
+)
 
 logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s: %(message)s", level=logging.INFO
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
+# Lines tagged [L] show only while member listings are on, [l] only once
+# they're retired (claim sales only), [I] only while the invite contest runs.
 HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 
-<b>Trading</b> (right here in DM — one post per day, up to 10 cards per post)
-/sell — post cards for sale
-/trade — post cards for trade
-/buy — post cards you're looking to buy
-/mylistings — your listings: ✏️ edit the price/details or mark them sold
-/listings — latest open listings
-/search &lt;text&gt; — search listings
-/paydetails — payment info for cards you've claimed
-Listings auto-close after 14 days — I'll DM you a renew button first.
+[L]<b>Trading</b> (right here in DM — one post per day, up to 10 cards per post)
+[L]/sell — post cards for sale
+[L]/trade — post cards for trade
+[L]/buy — post cards you're looking to buy
+[L]/mylistings — your listings: ✏️ edit the price/details or mark them sold
+[L]/listings — latest open listings
+[L]/search &lt;text&gt; — search listings
+[L]/paydetails — payment info for cards you've claimed
+[L]Listings auto-close after 14 days — I'll DM you a renew button first.
+[l]<b>Browsing</b>
+[l]/listings — cards on sale right now
+[l]/search &lt;text&gt; — search them
 
 <b>Offers</b>
 Reply <b>Offer 60</b> (or /offer 60) to any listing to negotiate.
-The seller can accept, decline or counter; you'll get the response here.
-/offers — offers waiting on you (sellers &amp; admins)
+[L]The seller can accept, decline or counter; you'll get the response here.
+[L]/offers — offers waiting on you (sellers &amp; admins)
+[l]The admins can accept, decline or counter; you'll get the response here.
 
 <b>Reputation &amp; wishlist</b>
 /rep — your deal reputation (reply to someone to see theirs)
 /want &lt;card&gt; — get a DM when a matching card is listed
 /wants — manage your wishlist
-After a sale closes, the buyer taps «🤝 I bought this» and the seller
-confirms — both earn rep.
+[L]After a sale closes, the buyer taps «🤝 I bought this» and the seller
+[L]confirms — both earn rep.
 
 <b>Buying in the Claim Sales topic</b>
 Reply <b>claim</b> to an admin's post — first claim wins! Then in this chat:
@@ -79,14 +91,15 @@ Reply <b>claim</b> to an admin's post — first claim wins! Then in this chat:
 /events — upcoming events (tap RSVP on the group post)
 Giveaways: tap «🎉 Join» on the giveaway post.
 
-<b>Invite contest</b>
-/mylink — your personal invite link (joins through it score for you)
-/invites — how many members you've brought in &amp; your rank
-/leaderboard — top inviters (highest win prizes!)
-
+[I]<b>Invite contest</b>
+[I]/mylink — your personal invite link (joins through it score for you)
+[I]/invites — how many members you've brought in &amp; your rank
+[I]/leaderboard — top inviters (highest win prizes!)
+[I]
 <b>Group</b>
 /rules — the group rules
-/guide — how-to guides for WTS, WTB, trades &amp; claim sales
+[L]/guide — how-to guides for WTS, WTB, trades &amp; claim sales
+[l]/guide — how-to guides for claim sales, events &amp; giveaways
 /report — reply to a scam or bait post to alert the admins privately
 /help — see this guide again
 """
@@ -101,21 +114,24 @@ ADMIN_HELP = """
 /setrules, /setwelcome — customise texts
 /verify on|off — new-member verification
 /antilink on|off — auto-remove invite links
-/autolist on|off — auto-save posts in marketplace topics as listings
+[L]/autolist on|off — auto-save posts in marketplace topics as listings
 /claimsonly on|off — claim sales topic: admins post, members only reply claim
 /adminonly — send inside a topic to lock it to admins (members' posts removed)
-/postlimit on|off — one WTS/WTB/trade post per member per day
-/expiry &lt;days&gt;|off — auto-close stale member listings (default 14 days; claim-sales stock never expires)
+[L]/postlimit on|off — one WTS/WTB/trade post per member per day
+[L]/expiry &lt;days&gt;|off — auto-close stale member listings (default 14 days; claim-sales stock never expires)
+/memberlistings on|off — member WTS/WTB/trades (off = claim sales only)
 /ban — reply to a member: ban them and remove all their posts
 /unban &lt;id&gt; · /banned — reverse a ban / list bans
 /id — reply to a message: get the sender's ID by DM
 /strike — reply to a member: issue a strike (2 = mute, 3 = ban)
 /unstrike — reply to a member: remove their latest strike
 /digest on|off|now — weekly Sunday summary post
-/invitewinner [n] [prize] — announce the top n inviters in the group
-/postleaderboard — post/refresh the pinned leaderboard in the invites topic
-/resetinvites — start a new invite-contest season
+/invitecontest on|off — run or retire the invite contest
+[I]/invitewinner [n] [prize] — announce the top n inviters in the group
+[I]/postleaderboard — post/refresh the pinned leaderboard in the invites topic
+[I]/resetinvites — start a new invite-contest season
 /stock — claim-sales stock: ✏️ edit any card's name, price or details
+/offers — offers waiting on the admin team, with Accept / Counter / Decline
 /orders — recent invoices &amp; payment status
 /invoicepdf &lt;id&gt; — a paid order's invoice + shipping address (sent to your DM)
 /ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM
@@ -133,10 +149,25 @@ ADMIN_HELP = """
 """
 
 
+def render_help(text: str) -> str:
+    """Drops the lines of features this group has switched off (see tags above)."""
+    shown = {"[L]": member_listings_on(), "[l]": not member_listings_on(),
+             "[I]": invite_contest_on()}
+    out = []
+    for line in text.split("\n"):
+        tag = line[:3]
+        if tag in shown:
+            if not shown[tag]:
+                continue
+            line = line[3:]
+        out.append(line)
+    return "\n".join(out)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = HELP_TEXT
+    text = render_help(HELP_TEXT)
     if await is_group_admin(context, update.effective_user.id):
-        text += ADMIN_HELP
+        text += render_help(ADMIN_HELP)
     await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
 
 

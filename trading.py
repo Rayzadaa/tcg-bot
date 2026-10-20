@@ -16,6 +16,7 @@ import db
 import rep
 import wants
 from helpers import (
+    LISTINGS_CLOSED,
     OFFER_TEXT_RE,
     admin_only_notice,
     display_name,
@@ -23,6 +24,7 @@ from helpers import (
     esc,
     group_cleanup_note,
     is_group_admin,
+    member_listings_on,
     mention,
     posted_as_channel,
     require_setup,
@@ -217,6 +219,9 @@ async def _group_command_cleanup(update: Update, context, kind: str):
 
 
 async def _start_listing(update: Update, context, kind: str) -> int:
+    if not member_listings_on():
+        await dm_or_redirect(update, context, LISTINGS_CLOSED, parse_mode=ParseMode.HTML)
+        return ConversationHandler.END
     if update.effective_chat.type != "private":
         await _group_command_cleanup(update, context, kind)
         return ConversationHandler.END
@@ -514,6 +519,9 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             pass  # needs delete permission
         schedule_delete(context, warn, delay=120)
         return
+
+    if not user_is_admin and not member_listings_on():
+        return  # claim sales only: a member's post never becomes a listing
 
     # claim-sales listings are stored as kind 'sell'; the topic decides the behavior
     listing_kind = "sell" if kind == "claimsales" else kind
@@ -1306,7 +1314,43 @@ async def renew_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 
+RETIRED_TOPIC_SETTINGS = ("topic_sell", "topic_buy", "topic_trade", "marketplace_topic",
+                          "guide_msg_sell", "guide_msg_buy", "guide_msg_trade")
+
+
+async def memberlistings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/memberlistings off — retire member WTS/WTB/trades: claim sales only."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Turning member listings on or off")
+        return
+    arg = context.args[0].lower() if context.args else ""
+    if arg == "off":
+        db.set_setting("memberlistings", "off")
+        archived = db.archive_member_listings()
+        for key in RETIRED_TOPIC_SETTINGS:  # those topics are being deleted
+            db.set_setting(key, "")
+        text = (
+            "🃏 <b>Member listings retired</b> — claim sales only.\n\n"
+            f"• {archived} open member listing(s) archived: out of /search, "
+            f"/listings and the digest, pending offers on them withdrawn. "
+            f"Nobody was messaged.\n"
+            "• /sell, /buy and /trade now reply that member listings are closed.\n"
+            "• The WTS / WTB / Trade topic assignments are cleared, so you can "
+            "delete those topics.\n\n"
+            "Undo anytime: /memberlistings on, then /settopic in new topics."
+        )
+    elif arg == "on":
+        db.set_setting("memberlistings", "on")
+        text = ("✅ Member listings are back on. Assign their topics with /settopic "
+                "sell, /settopic buy and /settopic trade.")
+    else:
+        state = "on" if member_listings_on() else "off (claim sales only)"
+        text = f"Member listings are {state}. Usage: /memberlistings on|off"
+    await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
+
+
 def register(application):
+    application.add_handler(CommandHandler("memberlistings", memberlistings_cmd))
     conv = ConversationHandler(
         entry_points=[
             CommandHandler("sell", start_sell),

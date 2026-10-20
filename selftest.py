@@ -1165,6 +1165,129 @@ async def test_bans():
           and db.get_listing(posted)["status"] == "removed")
 
 
+async def test_retired_features():
+    """Claim sales only: member listings and the invite contest switched off."""
+    section("Retiring member listings & the invite contest")
+    import bot as botmod
+    import guides
+    fresh_admin_cache()
+
+    # members can't flip the switches
+    cm = ctx(args=["off"])
+    um, mm = group_update(OTHER, text="/memberlistings off", name="Bob")
+    await trading.memberlistings_cmd(um, cm)
+    check("members can't retire member listings",
+          helpers.member_listings_on() and mm.deleted)
+
+    db.set_setting("topic_buy", 44)
+    open_card = db.add_listing(SELLER, "Max", "sell", "Retire Me", "NM", "S$20", None)
+    claimed_card = db.add_listing(SELLER, "Max", "sell", "Mid Deal", "NM", "S$30", None)
+    db.claim_listing(claimed_card, BUYER, "Fernando")
+    shop_card = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Shop Slab", "PSA 10",
+                               "S$200", None, shop=1)
+    stale_offer = db.add_offer(open_card, BUYER, "Fernando", 15.0)
+
+    fresh_admin_cache()
+    c = ctx(args=["off"])
+    u, _ = dm_update(ADMIN_A, "/memberlistings off", "RyanAdmin")
+    await trading.memberlistings_cmd(u, c)
+    check("open member listings are archived out of search",
+          db.get_listing(open_card)["status"] == "removed"
+          and all(r["id"] != open_card for r in db.open_listings(50)))
+    check("deals in progress and shop stock are left alone",
+          db.get_listing(claimed_card)["status"] == "claimed"
+          and db.get_listing(shop_card)["status"] == "open")
+    check("offers on archived listings are withdrawn",
+          db.get_offer(stale_offer)["status"] == "withdrawn")
+    check("the WTS/WTB/Trade topic assignments are cleared",
+          not db.get_setting("topic_sell") and not db.get_setting("topic_buy"))
+    check("sellers are not messaged when their listings are archived",
+          not c.bot.to_chat(SELLER))
+
+    c2 = ctx()
+    u2, _ = dm_update(OTHER, "/sell", "Bob")
+    state = await trading.start_sell(u2, c2)
+    check("/sell tells members listings are closed",
+          state == trading.ConversationHandler.END
+          and "Member listings are closed" in u2.message.replies[0][0])
+
+    fresh_admin_cache()
+    c3 = ctx(args=["off"])
+    u3, _ = dm_update(ADMIN_A, "/invitecontest off", "RyanAdmin")
+    await invites.invitecontest_cmd(u3, c3)
+    c4 = ctx()
+    u4, _ = dm_update(OTHER, "/mylink", "Bob")
+    await invites.mylink_cmd(u4, c4)
+    check("/mylink says the invite contest has ended",
+          "contest has ended" in u4.message.replies[0][0]
+          and db.get_invite_link(OTHER) is None)
+    fresh_admin_cache()
+    c5 = ctx()
+    u5, _ = dm_update(ADMIN_A, "/postleaderboard", "RyanAdmin")
+    await invites.postleaderboard_cmd(u5, c5)
+    check("no leaderboard is posted once the contest is retired",
+          not c5.bot.sent and not c5.bot.pins)
+
+    # joins are still recorded, just without the "joined through your invite" DM
+    before = db.invite_count(SELLER)
+    late = user(5353, "LateJoiner")
+    db.save_invite_link(SELLER, "Max", "https://t.me/+quietlink")
+    link = db.get_invite_link(SELLER)
+    cmu = types.SimpleNamespace(chat_member=types.SimpleNamespace(
+        chat=types.SimpleNamespace(id=GROUP),
+        old_chat_member=types.SimpleNamespace(status="left", user=late),
+        new_chat_member=types.SimpleNamespace(status="member", user=late),
+        invite_link=types.SimpleNamespace(invite_link=link["link"], name=f"inv{SELLER}",
+                                          creator=user(999, "RyujinBot", is_bot=True)),
+        from_user=late))
+    c6 = ctx()
+    await invites.track_chat_member(cmu, c6)
+    check("joins are still recorded quietly",
+          db.invite_count(SELLER) == before + 1 and not c6.bot.to_chat(SELLER))
+
+    # /help, /guide and /postguides no longer point anyone at retired features
+    fresh_admin_cache()
+    c7 = ctx()
+    u7, _ = dm_update(ADMIN_A, "/help", "RyanAdmin")
+    await botmod.start_cmd(u7, c7)
+    help_text = u7.message.replies[0][0]
+    check("/help drops /sell, the contest and member-listing admin tools",
+          "/sell" not in help_text and "/mylink" not in help_text
+          and "/postlimit" not in help_text and "/postleaderboard" not in help_text
+          and "/listings — cards on sale right now" in help_text
+          and "/memberlistings" in help_text and "[L]" not in help_text)
+    c8 = ctx(args=["wts"])
+    u8, _ = dm_update(OTHER, "/guide wts", "Bob")
+    await guides.guide_cmd(u8, c8)
+    c9 = ctx()
+    u9, _ = dm_update(OTHER, "/guide", "Bob")
+    await guides.guide_cmd(u9, c9)
+    check("/guide no longer offers the WTS/WTB/Trade guides",
+          "Member listings are closed" in u8.message.replies[0][0]
+          and "/guide wts" not in u9.message.replies[0][0]
+          and "Trades" not in guides.guide_text("welcome", "RyujinBot"))
+    db.set_setting("topic_giveaway", 46)
+    fresh_admin_cache()
+    c10 = ctx()
+    u10, _ = group_update(ADMIN_A, text="/postguides", name="RyanAdmin")
+    await guides.postguides_cmd(u10, c10)
+    check("/postguides doesn't drop the contest guide into the Giveaway topic",
+          all("INVITE CONTEST" not in t for _, t, *_ in c10.bot.sent))
+
+    # and both come straight back
+    fresh_admin_cache()
+    await trading.memberlistings_cmd(dm_update(ADMIN_A, "/memberlistings on")[0],
+                                     ctx(args=["on"]))
+    await invites.invitecontest_cmd(dm_update(ADMIN_A, "/invitecontest on")[0],
+                                    ctx(args=["on"]))
+    u11, _ = dm_update(OTHER, "/sell", "Bob")
+    db.set_setting("postlimit", "off")
+    state = await trading.start_sell(u11, ctx())
+    check("switching them back on restores /sell and the contest",
+          state == trading.CARD and helpers.invite_contest_on())
+    db.set_setting("postlimit", "on")
+
+
 async def main():
     setup_group()
     await test_claim_sales_and_checkout()
@@ -1175,6 +1298,7 @@ async def main():
     await test_moderation_and_guides()
     await test_bans()
     await test_security()
+    await test_retired_features()
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     failed = [name for name, ok, _ in RESULTS if not ok]
