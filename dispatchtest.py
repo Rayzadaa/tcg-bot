@@ -64,6 +64,7 @@ class Recorder(BaseRequest):
 
     def __init__(self):
         self.calls, self.mid = [], 20000
+        self.unreachable = set()  # members who never pressed Start on the bot
 
     async def initialize(self):
         pass
@@ -92,6 +93,11 @@ class Recorder(BaseRequest):
         name = url.rsplit("/", 1)[-1]
         p = dict(request_data.parameters) if request_data else {}
         self.calls.append((name, p))
+        if (name in ("sendMessage", "sendPhoto", "sendDocument")
+                and int(p.get("chat_id") or 0) in self.unreachable):
+            return 403, json.dumps({"ok": False, "error_code": 403, "description":
+                                    "Forbidden: bot can't initiate conversation with a user"
+                                    }).encode()
         if name == "getMe":
             r = {"id": BOT_ID, "is_bot": True, "first_name": "Ryujin",
                  "username": "RyujinBot", "can_join_groups": True,
@@ -122,6 +128,9 @@ class Recorder(BaseRequest):
 
     def deleted(self):
         return [int(p["message_id"]) for n, p in self.calls if n == "deleteMessage"]
+
+    def sent(self, name="sendMessage"):
+        return [p for n, p in self.calls if n == name]
 
     def answers(self):
         return [p.get("text") for n, p in self.calls if n == "answerCallbackQuery"]
@@ -197,11 +206,14 @@ def private(sender, text, edit_of=None):
             ("edited_message" if edit_of else "message"): m}, mid
 
 
-def button(sender, data):
+def button(sender, data, in_group_message=None):
+    """A button tap — in the sender's DM, or on a group message by its id."""
+    chat = ({"id": GROUP, "type": "supergroup", "title": "Ryujin TCG", "is_forum": True}
+            if in_group_message else {"id": sender["id"], "type": "private"})
     return {"update_id": _next("update"), "callback_query": {
         "id": str(_next("update")), "from": sender, "chat_instance": "c", "data": data,
-        "message": {"message_id": _next("message"), "date": int(time.time()),
-                    "chat": {"id": sender["id"], "type": "private"},
+        "message": {"message_id": in_group_message or _next("message"),
+                    "date": int(time.time()), "chat": chat,
                     "from": {"id": BOT_ID, "is_bot": True, "first_name": "Ryujin"},
                     "text": "x"}}}
 
@@ -356,6 +368,124 @@ async def test_channel_identities():
     check("anonymous admins can still post in a locked topic", anon not in NET.deleted())
 
 
+def _buttons(params):
+    """Every button on a recorded send/edit, as (text, callback_data or url)."""
+    markup = params.get("reply_markup") or {}
+    if isinstance(markup, str):
+        markup = json.loads(markup)
+    return [(b["text"], b.get("callback_data") or b.get("url"))
+            for row in markup.get("inline_keyboard", []) for b in row]
+
+
+async def post_card(caption):
+    """An admin posts a templated claim-sale card; returns (listing, bot reply id)."""
+    upd, mid = group_post(USERS[ADMIN_A], caption=caption, photo=True, topic=CLAIM_TOPIC)
+    await send(upd)
+    listing = db.listings_by_message(mid)[0]
+    reply = next(p for p in NET.sent() if "#%d" % listing["id"] in (p.get("text") or ""))
+    return listing, reply
+
+
+async def test_claim_and_offer_buttons():
+    section("🛒 Claim and 💰 Offer buttons")
+    import trading
+    fer, bob = USERS[777], USERS[888]
+    ann = person(999001, "Ann")
+
+    card, reply = await post_card("Card: Umbreon VMAX Alt\nPrice: S$300\nGrade: PSA 10")
+    lid, post = card["id"], db.get_listing(card["id"])["message_id"]
+    kinds = dict(_buttons(reply))
+    check("a new claim-sale card gets 🛒 Claim and 💰 Make an offer buttons",
+          kinds.get("🛒 Claim") == f"buy:{lid}"
+          and (kinds.get("💰 Make an offer") or "").endswith(f"?start=offer_{lid}"))
+
+    await send(button(fer, f"buy:{lid}", in_group_message=post))
+    listing = db.get_listing(lid)
+    check("tapping 🛒 Claim claims the card", listing["claimed_by"] == 777)
+    check("...the buyer gets the claim DM and a confirmation pop-up",
+          any("You claimed listing" in t for t in NET.to(777))
+          and any("You claimed" in (a or "") for a in NET.answers()))
+    check("...the group sees '✅ Claimed by' under the card",
+          any("Claimed</b> by" in t for t in NET.to(GROUP)))
+    redraw = [p for p in NET.sent("editMessageText") if int(p["message_id"]) == post]
+    check("...and the card's buttons switch to 'claimed'",
+          redraw and "claimed by Fernando" in redraw[-1]["text"]
+          and not any(d == f"buy:{lid}" for _, d in _buttons(redraw[-1])))
+
+    await send(button(bob, f"buy:{lid}", in_group_message=post))
+    check("a second tap loses: first claim wins",
+          db.get_listing(lid)["claimed_by"] == 777
+          and any("just claimed by someone else" in (a or "") for a in NET.answers()))
+
+    # reply-claims still work alongside the button, and hide the buttons too
+    card2, _ = await post_card("Card: Espeon VMAX\nPrice: S$120")
+    post2 = db.get_listing(card2["id"])["message_id"]
+    await send(group_post(bob, text="claim", topic=CLAIM_TOPIC,
+                          reply_to=card2["source_message_id"],
+                          reply_from=USERS[ADMIN_A])[0])
+    redraw2 = [p for p in NET.sent("editMessageText") if int(p["message_id"]) == post2]
+    check("replying 'claim' still works, and hides the buttons",
+          db.get_listing(card2["id"])["claimed_by"] == 888
+          and redraw2 and not _buttons(redraw2[-1])[0][1].startswith("buy:"))
+
+    await send(private(USERS[ADMIN_A], f"/reopen {lid}")[0])
+    redraw = [p for p in NET.sent("editMessageText") if int(p["message_id"]) == post]
+    check("/reopen brings the buttons back",
+          db.get_listing(lid)["status"] == "open"
+          and redraw and (f"buy:{lid}") in dict(_buttons(redraw[-1])).values())
+
+    # a buyer who never started the bot is sent to it, and lands on their cart
+    NET.unreachable.add(999001)
+    await send(button(ann, f"buy:{lid}", in_group_message=post))
+    opened = [p.get("url") for n, p in NET.calls if n == "answerCallbackQuery"]
+    check("a buyer I can't DM yet is opened straight into my chat",
+          db.get_listing(lid)["claimed_by"] == 999001
+          and any((u or "").endswith("?start=cart") for u in opened))
+    NET.unreachable.discard(999001)
+    await send(private(ann, "/start cart")[0])
+    check("...and pressing Start shows their cart",
+          any("Cart" in t and "Umbreon" in t for t in NET.to(999001)))
+
+    # 💰 Make an offer: deep link -> amount -> the usual admin review
+    card3, _ = await post_card("Card: Sylveon VMAX\nPrice: S$200")
+    await send(private(bob, f"/start offer_{card3['id']}")[0])
+    check("💰 Make an offer asks for an amount in DM",
+          any("Make an offer" in t and "S$200" in t for t in NET.to(888)))
+    await send(private(bob, "about ninety")[0])
+    check("...a non-number is asked again", any("just the amount" in t for t in NET.to(888)))
+    await send(private(bob, "180")[0])
+    offer = db.pending_offer(card3["id"], 888)
+    check("...the amount becomes an offer for the admins to review",
+          offer is not None and offer["amount"] == 180.0
+          and any("New offer" in t for t in NET.to(ADMIN_A) + NET.to(ADMIN_B)))
+    await send(private(fer, f"/start offer_{lid}")[0])
+    check("an offer on a card that's already claimed is refused",
+          any("isn't available" in t for t in NET.to(777))
+          and db.pending_offer(lid, 777) is None)
+    await send(private(fer, "/start")[0])
+    check("a plain /start still shows the help",
+          any("what you can do" in t for t in NET.to(777)))
+
+    # cards posted before the buttons existed get them once, after deploy
+    old_card = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Old Stock", "PSA 9",
+                              "S$90", None, source="member", source_message_id=8999,
+                              shop=1)
+    db.set_listing_message(old_card, 9000, source_message_id=8999)
+    real_sleep, trading.asyncio = trading.asyncio, type(
+        "A", (), {"sleep": staticmethod(lambda s: asyncio.sleep(0))})
+    try:
+        NET.calls.clear()
+        job = type("Ctx", (), {"bot": APP.bot})()
+        await trading.add_claim_buttons_job(job)
+        await trading.add_claim_buttons_job(job)  # second run is a no-op
+    finally:
+        trading.asyncio = real_sleep
+    backfilled = [p for p in NET.sent("editMessageText") if int(p["message_id"]) == 9000]
+    check("existing cards get their buttons once after the update",
+          len(backfilled) == 1
+          and f"buy:{old_card}" in dict(_buttons(backfilled[0])).values())
+
+
 async def test_ban_through_dispatch():
     section("Bans, end to end")
     troll = person(4242, "Troll")
@@ -372,6 +502,7 @@ async def main():
     await test_edits()
     await test_forged_buttons()
     await test_channel_identities()
+    await test_claim_and_offer_buttons()
     await test_ban_through_dispatch()
 
     check("no handler raised an error anywhere", not ERRORS,

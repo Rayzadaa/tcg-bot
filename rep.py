@@ -340,7 +340,13 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     deleted_posts = 0
     for listing in listings:
         deleted_posts += await _delete_listing_posts(context, listing)
+    held = [r["id"] for r in db.claimed_by_user(target_id)]
     counts = db.purge_member_data(target_id)
+    import trading  # local import: trading imports rep
+    for listing_id in held:  # released claims get their Claim/Offer buttons back
+        released = db.get_listing(listing_id)
+        if released is not None and released["status"] == "open":
+            await trading.refresh_group_post(context, released)
 
     # 2. remove them from the group, revoking their own messages with them
     group_id = db.get_group_id()

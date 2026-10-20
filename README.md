@@ -63,7 +63,7 @@ Both come back with `on` (`/memberlistings on` then `/settopic` the new topics;
 | `/invoicepdf <id>` | admins | anywhere (answered in DM) | rebuilds a **paid** order's invoice PDF including the buyer's shipping address, so you can post the parcel |
 | `/setpaynow`, `/setdelivery`, `/setshop` | admins | anywhere | PayNow QR target (UEN/mobile), delivery options & fees, invoice shop name |
 | `/setlogo` | admins | DM (photo captioned `/setlogo`) | logo banner on invoices, stored next to the database; `/setlogo off` removes it |
-| `/offer <amount>` | anyone | reply to a listing (or `/offer <id> <amount>` in DM) | private offer to the seller (all admins for shop stock) with Accept/Counter/Decline buttons; accepted offers claim the item at the agreed price |
+| `/offer <amount>` | anyone | reply to a listing (or `/offer <id> <amount>` in DM, or the 💰 Make an offer button on claim-sale cards) | private offer to the seller (all admins for shop stock) with Accept/Counter/Decline buttons; accepted offers claim the item at the agreed price |
 | `/offers` | sellers & admins | DM | every offer still waiting on you, with the same buttons |
 | `/rep` | anyone | anywhere | reputation card (confirmed deals, listings, strikes); reply to a member to see theirs |
 | `/want <card>`, `/wants` | anyone | anywhere | wishlist: DM alert when a matching card is listed (max 10 terms) |
@@ -127,6 +127,17 @@ bot DMs the claimer the payment instructions set via `/setpayment`. The claimer
 pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
 release a backed-out claim with `/reopen <id>`. Turn the restriction off with
 `/claimsonly off` (claims still work, members can also chat/post).
+
+**🛒 Claim and 💰 Make an offer buttons.** The bot's reply under every claim-sale
+card carries two buttons, so members can buy without typing — this keeps the shop
+working even if the group is set so members can't send messages. 🛒 Claim is the
+same first-claim-wins as replying "claim" (same DM, same "✅ Claimed by" note); a
+buyer the bot can't DM yet is opened straight into its chat and shown their cart.
+💰 Make an offer opens a DM that asks for an amount and sends it for admin review.
+The buttons disappear once the card is claimed and come back if `/reopen` (or a ban)
+releases it. Replying "claim" / "Offer 90" keeps working alongside them. Cards
+posted before the buttons existed get them automatically about a minute after the
+bot restarts.
 
 Admins may post with Telegram's "Remain anonymous" setting: those listings are
 attributed to "Admin Team", claimers are told to send payment proof to any admin,

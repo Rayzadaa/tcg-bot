@@ -68,7 +68,8 @@ HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 [l]/search &lt;text&gt; — search them
 
 <b>Offers</b>
-Reply <b>Offer 60</b> (or /offer 60) to any listing to negotiate.
+Tap <b>💰 Make an offer</b> on a claim-sale card, or reply <b>Offer 60</b>
+(or /offer 60) to any listing to negotiate.
 [L]The seller can accept, decline or counter; you'll get the response here.
 [L]/offers — offers waiting on you (sellers &amp; admins)
 [l]The admins can accept, decline or counter; you'll get the response here.
@@ -81,7 +82,8 @@ Reply <b>Offer 60</b> (or /offer 60) to any listing to negotiate.
 [L]confirms — both earn rep.
 
 <b>Buying in the Claim Sales topic</b>
-Reply <b>claim</b> to an admin's post — first claim wins! Then in this chat:
+Tap <b>🛒 Claim</b> under a card (or reply <b>claim</b>) — first claim wins!
+Then in this chat:
 /cart — your claimed items &amp; total
 /invoice — choose delivery, get a PDF invoice + PayNow QR
 /address — save your shipping details
@@ -165,6 +167,10 @@ def render_help(text: str) -> str:
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # "/start cart" — from the 🛒 Claim button when I couldn't DM them yet
+    if context.args and context.args[0] == "cart" and update.effective_chat.type == "private":
+        await shop.cart_cmd(update, context)
+        return
     text = render_help(HELP_TEXT)
     if await is_group_admin(context, update.effective_user.id):
         text += render_help(ADMIN_HELP)
@@ -302,6 +308,7 @@ async def post_init(application: Application):
     application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
     application.job_queue.run_repeating(shop.reminder_job, interval=12 * 3600, first=900)
     application.job_queue.run_daily(digest.digest_job, time=dtime(hour=10, tzinfo=config.TZ))
+    application.job_queue.run_once(trading.add_claim_buttons_job, 60)
     logging.info("Reminders, listing expiry, payment reminders and digest scheduled.")
 
 
@@ -309,6 +316,7 @@ def register_all(application):
     """Every handler, in production order — the dispatch tests build from this too."""
     # group=-2: before everything, the ban check included
     application.add_handler(MessageHandler(EDITS_TO_IGNORE, ignore_edits), group=-2)
+    offers.register_offer_link(application)  # "/start offer_12" before plain /start
     application.add_handler(CommandHandler(["start", "help"], start_cmd))
     application.add_handler(CommandHandler("version", version_cmd))
     trading.register(application)

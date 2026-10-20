@@ -39,12 +39,15 @@ OFFER_TEXT_RE = re.compile(
 )
 
 
-def start_chat_markup(context) -> InlineKeyboardMarkup:
+def start_link(context, payload: str = "go") -> str:
+    """t.me link that opens the bot's DM; pressing Start sends /start <payload>."""
+    return f"https://t.me/{context.bot.username}?start={payload}"
+
+
+def start_chat_markup(context, payload: str = "go") -> InlineKeyboardMarkup:
     """Deep-link button that opens the bot's DM with a Start prompt."""
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            "💬 Start Chat with Bot", url=f"https://t.me/{context.bot.username}?start=go"
-        )
+        InlineKeyboardButton("💬 Start Chat with Bot", url=start_link(context, payload))
     ]])
 
 _admin_cache = {"ts": 0.0, "ids": frozenset()}
@@ -73,7 +76,7 @@ def invite_contest_on() -> bool:
 LISTINGS_CLOSED = (
     "🃏 <b>Member listings are closed</b> — WTS, WTB and trades have been retired, "
     "and the group is claim sales only now.\n\n"
-    "To buy, reply <b>claim</b> to a card in the Claim Sales topic. Hunting for "
+    "To buy, tap <b>🛒 Claim</b> on a card in the Claim Sales topic. Hunting for "
     "something? /want &lt;card&gt; and I'll DM you when one is posted."
 )
 CONTEST_ENDED = (

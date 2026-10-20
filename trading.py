@@ -1,7 +1,14 @@
 """Trading: /sell and /trade guided flows (in DM), listings browse/search/close."""
+import asyncio
 import re
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.ext import (
     CallbackQueryHandler,
@@ -30,6 +37,7 @@ from helpers import (
     require_setup,
     schedule_delete,
     start_chat_markup,
+    start_link,
     topic_kwargs,
 )
 
@@ -583,14 +591,9 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         # topic must not be paid for through the shop's PayNow account
         shop=1 if (kind == "claimsales" and user_is_admin) else 0,
     )
-    keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("✅ Mark as sold / closed", callback_data=f"close:{listing_id}")]]
-    )
     hint = 'Reply "claim" to buy!' if kind == "claimsales" else "Reply or PM to deal!"
-    reply = await msg.reply_text(
-        f"📌 Saved as listing #{listing_id} — findable via /search and /listings. {hint}",
-        reply_markup=keyboard,
-    )
+    text, keyboard = member_reply(context, db.get_listing(listing_id), saved_hint=hint)
+    reply = await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
     db.set_listing_message(listing_id, reply.message_id)
     try:
         await wants.notify_matches(context, [db.get_listing(listing_id)], msg.message_id)
@@ -709,8 +712,17 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
         )
         return
 
+    dm_ok = await _send_claim_dm(context, listing, user)
+    await msg.reply_text(
+        _claimed_note(context, user, dm_ok), parse_mode=ParseMode.HTML,
+        reply_markup=start_chat_markup(context, "cart"),
+    )
+    await edit_group_post_claimed(context, listing["id"])
+
+
+async def _send_claim_dm(context, listing, user) -> bool:
+    """The buyer's 'you claimed it' DM. False if they never started the bot."""
     price = listing["price_or_want"] or "see the post"
-    dm_ok = True
     try:
         await context.bot.send_message(
             user.id,
@@ -722,9 +734,13 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
             + claim_instructions(user.id),
             parse_mode=ParseMode.HTML,
         )
+        return True
     except Exception:
-        dm_ok = False
+        return False
 
+
+def _claimed_note(context, user, dm_ok: bool) -> str:
+    """The public '✅ Claimed by …' confirmation under the card."""
     claimer = mention(user.id, display_name(user))
     username = f" | @{user.username}" if user.username else ""
     if dm_ok:
@@ -736,11 +752,70 @@ async def _handle_claim(context: ContextTypes.DEFAULT_TYPE, msg):
             f"🔹 Send '/start' to our bot\n"
             f"🔹 Then send /invoice to pay"
         )
-    await msg.reply_text(
-        f"✅ <b>Claimed</b> by {claimer}{esc(username)}\nQty: x1\n\n{note}",
-        parse_mode=ParseMode.HTML,
-        reply_markup=start_chat_markup(context),
-    )
+    return f"✅ <b>Claimed</b> by {claimer}{esc(username)}\nQty: x1\n\n{note}"
+
+
+async def add_claim_buttons_job(context: ContextTypes.DEFAULT_TYPE):
+    """Once, after the buttons shipped: give claim-sale cards that were already
+    in the topic their 🛒 Claim / 💰 Offer buttons."""
+    if db.get_setting("claim_buttons_added"):
+        return
+    for listing in db.shop_listings(500):
+        if listing["source"] == "member" and listing["message_id"] and is_claim_sale(listing):
+            await refresh_group_post(context, listing)
+            await asyncio.sleep(3)  # well under Telegram's per-group edit limit
+    db.set_setting("claim_buttons_added", "1")
+
+
+async def claim_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🛒 Claim under a claim-sale card: the same first-claim-wins as replying
+    "claim", for members who can't (or don't want to) type in the group."""
+    query = update.callback_query
+    user = query.from_user
+    listing = db.get_listing(int(query.data.split(":")[1]))
+    if listing is None or not is_claim_sale(listing):
+        await query.answer("This card isn't available.", show_alert=True)
+        return
+    if user.id == listing["user_id"]:
+        await query.answer("That's your own listing 😄", show_alert=True)
+        return
+    if listing["status"] != "open" or not db.claim_listing(
+        listing["id"], user.id, display_name(user)
+    ):
+        listing = db.get_listing(listing["id"])
+        await query.answer(
+            f"Sorry — #{listing['id']} was just claimed by someone else."
+            if listing["status"] == "claimed" else f"Sorry — #{listing['id']} is sold.",
+            show_alert=True,
+        )
+        # no redraw here: the winning tap already did it, and in a rush of
+        # taps every loser redrawing the same post would hit Telegram's limits
+        return
+
+    listing = db.get_listing(listing["id"])
+    dm_ok = await _send_claim_dm(context, listing, user)
+    if dm_ok:
+        await query.answer(f"🛒 You claimed #{listing['id']}! Check my DM for the next "
+                           f"steps.", show_alert=True)
+    else:
+        # opens their chat with me; pressing Start shows their cart
+        await query.answer(url=start_link(context, "cart"))
+
+    group_id = db.get_group_id()
+    anchor = listing["source_message_id"] or listing["message_id"]
+    if group_id:
+        try:
+            await context.bot.send_message(
+                group_id, _claimed_note(context, user, dm_ok),
+                parse_mode=ParseMode.HTML,
+                reply_markup=start_chat_markup(context, "cart"),
+                reply_parameters=ReplyParameters(
+                    message_id=anchor, allow_sending_without_reply=True
+                ) if anchor else None,
+                **topic_kwargs("claimsales"),
+            )
+        except Exception:
+            pass  # the claim itself stands; the DM / cart has everything they need
     await edit_group_post_claimed(context, listing["id"])
 
 
@@ -829,10 +904,12 @@ async def edit_group_post_claimed(context, listing_id: int):
     """Stamps a bot-posted single listing 🔒 CLAIMED so browsers stop offering."""
     listing = db.get_listing(listing_id)
     group_id = db.get_group_id()
-    if (
-        listing is None or not group_id or not listing["message_id"]
-        or listing["source"] != "bot" or listing["status"] != "claimed"
-    ):
+    if listing is None or not group_id or not listing["message_id"]:
+        return
+    if listing["source"] == "member" and listing["status"] == "claimed":
+        await refresh_group_post(context, listing)  # hides the Claim/Offer buttons
+        return
+    if listing["source"] != "bot" or listing["status"] != "claimed":
         return
     if len(db.listings_by_group_message(listing["message_id"])) > 1:
         return  # multi-card posts re-render on close instead
@@ -929,6 +1006,43 @@ def listing_edit_summary(listing) -> str:
     )
 
 
+def is_claim_sale(listing) -> bool:
+    """Shop stock in the claim-sales topic — the cards that get Claim/Offer buttons."""
+    return is_shop_listing(listing) and listing["kind"] == "sell"
+
+
+def member_reply(context, listing, saved_hint=None):
+    """Text + buttons for the bot's reply under a topic post, for its current
+    state. Claim-sale cards carry 🛒 Claim / 💰 Offer while open, so members
+    can buy with a tap even when they can't type in the group."""
+    lid = listing["id"]
+    sold_button = [InlineKeyboardButton("✅ Mark as sold / closed",
+                                        callback_data=f"close:{lid}")]
+    if is_claim_sale(listing):
+        price = esc(listing["price_or_want"]) or "price on the post"
+        if listing["status"] == "open":
+            text = (f"🃏 <b>#{lid} {esc(listing['card'])}</b> — {price}\n"
+                    f"Tap <b>🛒 Claim</b> or reply <b>claim</b> — first claim wins!")
+            rows = [[InlineKeyboardButton("🛒 Claim", callback_data=f"buy:{lid}"),
+                     InlineKeyboardButton("💰 Make an offer",
+                                          url=start_link(context, f"offer_{lid}"))],
+                    sold_button]
+            return text, InlineKeyboardMarkup(rows)
+        if listing["status"] == "claimed":
+            who = esc(listing["claimed_by_name"] or "a member")
+            return (f"🔒 <b>#{lid} {esc(listing['card'])}</b> — claimed by {who}, "
+                    f"pending payment", InlineKeyboardMarkup([sold_button]))
+        return (f"✅ <b>SOLD / CLOSED</b> — listing #{lid} ({esc(listing['card'])})",
+                None)
+    if saved_hint:
+        return (f"📌 Saved as listing #{lid} — findable via /search and /listings. "
+                f"{saved_hint}", InlineKeyboardMarkup([sold_button]))
+    _, label, _ = KIND_INFO[listing["kind"]]
+    price = f" — {label}: {esc(listing['price_or_want'])}" if listing["price_or_want"] else ""
+    return (f"📌 Listing #{lid} (edited): <b>{esc(listing['card'])}</b>{price}\n"
+            f"{esc(listing['details'])}", InlineKeyboardMarkup([sold_button]))
+
+
 async def refresh_group_post(context, listing):
     """Re-renders whatever the bot posted for this listing after an edit."""
     group_id = db.get_group_id()
@@ -942,17 +1056,10 @@ async def refresh_group_post(context, listing):
     try:
         if listing["source"] == "member":
             # the member's own post can't be edited by a bot; update our reply
-            _, label, _ = KIND_INFO[listing["kind"]]
-            price = f" — {label}: {esc(listing['price_or_want'])}" \
-                if listing["price_or_want"] else ""
+            text, markup = member_reply(context, listing)
             await context.bot.edit_message_text(
-                f"📌 Listing #{listing['id']} (edited): <b>{esc(listing['card'])}</b>"
-                f"{price}\n{esc(listing['details'])}",
-                chat_id=group_id, message_id=listing["message_id"],
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    "✅ Mark as sold / closed", callback_data=f"close:{listing['id']}"
-                )]]),
+                text, chat_id=group_id, message_id=listing["message_id"],
+                parse_mode=ParseMode.HTML, reply_markup=markup,
             )
         elif len(siblings) > 1:
             await context.bot.edit_message_text(
@@ -1405,6 +1512,7 @@ def register(application):
     application.add_handler(CommandHandler("mylistings", mylistings_cmd))
     application.add_handler(CommandHandler("paydetails", paydetails_cmd))
     application.add_handler(CallbackQueryHandler(close_callback, pattern=r"^close:\d+$"))
+    application.add_handler(CallbackQueryHandler(claim_button, pattern=r"^buy:\d+$"))
     application.add_handler(CallbackQueryHandler(renew_callback, pattern=r"^renew:\d+$"))
     # group=2: runs alongside command handlers and the anti-link filter (group=1)
     application.add_handler(

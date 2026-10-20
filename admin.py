@@ -392,6 +392,9 @@ async def reopen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     listing_id = int(context.args[0])
     if db.reopen_listing(listing_id):
+        import trading  # local import: trading imports helpers, not admin
+        # redraw the post: drop the 🔒 CLAIMED stamp, bring the Claim/Offer buttons back
+        await trading.refresh_group_post(context, db.get_listing(listing_id))
         await update.message.reply_text(
             f"Listing #{listing_id} is open again ✅ (claim released)"
         )

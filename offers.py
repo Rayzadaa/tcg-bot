@@ -46,6 +46,7 @@ from trading import (
 )
 
 COUNTER = 0  # conversation state for entering a counter amount
+OFFER_AMOUNT = 1  # state for the 💰 Make an offer button's amount
 
 OFFER_COOLDOWN_SECONDS = 120
 
@@ -550,6 +551,73 @@ async def buyer_counter_action(update: Update, context: ContextTypes.DEFAULT_TYP
             )
         except Exception:
             continue
+
+
+# ---------- 💰 Make an offer button ----------
+# The button is a t.me deep link: it opens the buyer's DM with me and sends
+# "/start offer_<id>". Members can make offers without typing in the group.
+
+async def offer_link_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    listing = db.get_listing(int(context.args[0].split("_", 1)[1]))
+    user = update.effective_user
+    if listing is None or listing["status"] != "open":
+        await update.message.reply_text("That card isn't available any more.")
+        return ConversationHandler.END
+    if listing["user_id"] == user.id:
+        await update.message.reply_text("That's your own listing 😄")
+        return ConversationHandler.END
+    context.user_data["offer_listing"] = listing["id"]
+    asking = esc(listing["price_or_want"]) or "see the post"
+    await update.message.reply_text(
+        f"💰 <b>Make an offer</b>\n"
+        f"🃏 #{listing['id']} {esc(listing['card'])}\n"
+        f"🏷 Asking: {asking}\n\n"
+        f"Send the amount you'd like to pay — just the number, e.g. <b>90</b>.\n"
+        f"(/cancel to stop)",
+        parse_mode=ParseMode.HTML,
+    )
+    return OFFER_AMOUNT
+
+
+async def offer_link_amount(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    amount = _amount(update.message.text)
+    if amount is None:
+        await update.message.reply_text("Send just the amount, e.g. 90 — or /cancel.")
+        return OFFER_AMOUNT
+    listing = db.get_listing(context.user_data.pop("offer_listing", 0))
+    if listing is None:
+        await update.message.reply_text("That card isn't available any more.")
+        return ConversationHandler.END
+    ok, text, _ = await _place_offer(context, listing, update.effective_user, amount)
+    if not ok:  # on success _place_offer has already confirmed it by DM
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    return ConversationHandler.END
+
+
+async def offer_link_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("offer_listing", None)
+    await update.message.reply_text("Offer cancelled — nothing was sent.")
+    return ConversationHandler.END
+
+
+def register_offer_link(application):
+    """Must be registered before the plain /start handler, which would
+    otherwise answer "/start offer_12" with the help text."""
+    application.add_handler(ConversationHandler(
+        entry_points=[CommandHandler(
+            "start", offer_link_start,
+            filters=filters.ChatType.PRIVATE & filters.Regex(r"^/start offer_\d+$"),
+        )],
+        states={
+            OFFER_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND,
+                                          offer_link_amount)],
+        },
+        fallbacks=[
+            CommandHandler("cancel", offer_link_cancel),
+            MessageHandler(filters.COMMAND, offer_link_cancel),
+        ],
+        conversation_timeout=10 * 60,
+    ))
 
 
 def register(application):
