@@ -837,6 +837,21 @@ async def test_security():
             height, bottom = float(img.group(2)), float(img.group(4))
             clear = max(baselines) < bottom and height < 100  # pt, i.e. a band
         check("the invoice logo never overlaps the text", clear)
+
+        # a hostile or oversized upload never becomes the logo every invoice loads
+        from pathlib import Path as _Path
+        good = shop.LOGO_PATH.read_bytes()
+        junk = _Path(_TMP) / "upload.bin"
+        junk.write_bytes(b"\x89PNG\r\n\x1a\nnot an image")
+        corrupt_refused = shop.normalise_logo(junk, shop.LOGO_PATH) is not None
+        _Image.new("1", (9000, 9000)).save(junk, "PNG")  # 81 MP, a few KB on disk
+        huge_refused = shop.normalise_logo(junk, shop.LOGO_PATH) is not None
+        _Image.new("RGB", (5000, 1250)).save(junk, "PNG")
+        shrunk = shop.normalise_logo(junk, shop.LOGO_PATH) is None
+        with _Image.open(shop.LOGO_PATH) as _stored:
+            small = max(_stored.size) <= shop.LOGO_MAX_SIDE_PX
+        check("bad or oversized logos are refused; good ones are shrunk",
+              corrupt_refused and huge_refused and shrunk and small and good)
     finally:
         shop.LOGO_PATH.unlink(missing_ok=True)
 

@@ -59,6 +59,31 @@ LOGO_PATH = Path(db.DB_PATH).parent / "invoice_logo.png"
 
 LOGO_MAX_HEIGHT_MM = 28  # a header band, not half the page
 
+# /setlogo keeps a small, re-encoded copy: every invoice loads the logo, and a
+# huge image (a 17 KB PNG can be 144 megapixels) cost ~250 MB per invoice
+LOGO_MAX_SOURCE_PIXELS = 40_000_000   # refuse anything bigger, unread
+LOGO_MAX_SIDE_PX = 1600               # plenty for a 28 mm print band
+
+
+def normalise_logo(src: Path, dest: Path) -> str | None:
+    """Checks an uploaded image and saves it as a small PNG at dest.
+    Returns None on success, else the reason it was refused."""
+    from PIL import Image
+    try:
+        with Image.open(src) as img:
+            w, h = img.size  # header only — nothing decoded yet
+            if w * h > LOGO_MAX_SOURCE_PIXELS:
+                return (f"that image is {w}×{h} — far bigger than a logo needs. "
+                        f"Please send one under about 6000×6000.")
+            img.thumbnail((LOGO_MAX_SIDE_PX, LOGO_MAX_SIDE_PX))
+            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+            staged = dest.with_name(dest.name + ".new")
+            img.save(staged, "PNG", optimize=True)
+        staged.replace(dest)  # swap in whole, so a failure keeps the old logo
+    except Exception:
+        return "that doesn't look like an image I can read (try a PNG or JPG)."
+    return None
+
 
 _PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
 
@@ -799,12 +824,19 @@ async def setlogo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML,
         )
         return
+    upload = LOGO_PATH.with_name("invoice_logo.upload")
     try:
         tg_file = await context.bot.get_file(file_id)
         LOGO_PATH.parent.mkdir(parents=True, exist_ok=True)
-        await tg_file.download_to_drive(custom_path=str(LOGO_PATH))
+        await tg_file.download_to_drive(custom_path=str(upload))
+        refused = normalise_logo(upload, LOGO_PATH)
     except Exception:
         await msg.reply_text("⚠️ I couldn't save that image — please try again.")
+        return
+    finally:
+        upload.unlink(missing_ok=True)
+    if refused:
+        await msg.reply_text(f"⚠️ Logo not changed: {refused}")
         return
     await msg.reply_text(
         f"✅ Logo saved — it'll appear at the top of every invoice.\n"
