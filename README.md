@@ -91,6 +91,7 @@ Both come back with `on` (`/memberlistings on` then `/settopic` the new topics;
 | `/adminonly` | admins | inside a topic | lock/unlock that topic so only admins can post; members' messages are removed with a note pointing them to General |
 | `/postlimit on\|off` | admins | anywhere | one WTS/WTB/trade post per member per day, admins exempt (default on) |
 | `/reopen <id>` | admins | anywhere | release a claim / reopen a listing |
+| `/claimhours <hours>\|off` | admins | anywhere | how long claim-sales buyers have to send payment proof before the card goes back on sale (default 24) |
 | `/giveaway <prize>` | admins | anywhere | start a giveaway with a Join button |
 | `/draw <id>` | admins | anywhere | pick and announce a random giveaway winner |
 | `/setup` | admins | in the group | link the bot to the group |
@@ -127,6 +128,16 @@ bot DMs the claimer the payment instructions set via `/setpayment`. The claimer
 pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
 release a backed-out claim with `/reopen <id>`. Turn the restriction off with
 `/claimsonly off` (claims still work, members can also chat/post).
+
+**Pay within 24 hours.** A claim-sales buyer has 24 hours from claiming to send
+their payment screenshot. Four hours before the deadline they get a reminder DM;
+at the deadline the card goes back on sale (its 🛒 Claim button returns), any unpaid
+invoice for it is cancelled, the buyer is told, the topic gets one "back on sale"
+post listing the released cards, and admins get a DM naming who let claims lapse.
+Once a screenshot is sent the claim is safe while admins review it; a rejected
+screenshot restarts the buyer's 24 hours. Claims already open when this shipped
+started their clock at deploy. Change it with `/claimhours <2–168>` or turn it off
+with `/claimhours off`.
 
 **🛒 Claim and 💰 Make an offer buttons.** The bot's reply under every claim-sale
 card carries two buttons, so members can buy without typing — this keeps the shop

@@ -200,6 +200,14 @@ def init_db():
             conn.execute(
                 "UPDATE listings SET shop = 1 WHERE claimed_by IS NOT NULL OR user_id < 0"
             )
+        if "claimed_at" not in cols:
+            # the 24-hour pay-or-release clock. Claims already open when this
+            # arrives start their clock now, so nobody is released without warning
+            conn.execute("ALTER TABLE listings ADD COLUMN claimed_at TEXT")
+            conn.execute("ALTER TABLE listings ADD COLUMN claim_warned INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "UPDATE listings SET claimed_at = datetime('now') WHERE status = 'claimed'"
+            )
         event_cols = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
         if "end_time" not in event_cols:
             conn.execute("ALTER TABLE events ADD COLUMN end_time TEXT")
@@ -297,7 +305,8 @@ def claim_listing(listing_id: int, user_id: int, user_name: str) -> bool:
     """Atomically claims an open listing. Returns False if someone beat them to it."""
     with get_conn() as conn:
         cur = conn.execute(
-            "UPDATE listings SET status = 'claimed', claimed_by = ?, claimed_by_name = ? "
+            "UPDATE listings SET status = 'claimed', claimed_by = ?, claimed_by_name = ?, "
+            "claimed_at = datetime('now'), claim_warned = 0 "
             "WHERE id = ? AND status = 'open'",
             (user_id, user_name, listing_id),
         )
@@ -380,6 +389,83 @@ def user_open_listings(user_id: int):
 def close_listing(listing_id: int):
     with get_conn() as conn:
         conn.execute("UPDATE listings SET status = 'closed' WHERE id = ?", (listing_id,))
+
+
+# ---------- claim-sales pay-or-release clock ----------
+
+_CLAIM_AGE = "(julianday('now') - julianday(claimed_at)) * 24"  # hours
+
+# shop stock only (member-to-member deals don't go through invoices), and a
+# claim is safe once its buyer has sent payment proof (or it's been approved)
+_UNPAID_SHOP_CLAIM = (
+    "status = 'claimed' AND claimed_at IS NOT NULL AND (shop = 1 OR user_id < 0) "
+    "AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = listings.claimed_by "
+    "AND i.status IN ('submitted', 'paid') "
+    "AND ',' || i.listing_ids || ',' LIKE '%,' || listings.id || ',%')"
+)
+
+
+def claims_needing_pay_reminder(hours: float, warn_before: float):
+    with get_conn() as conn:
+        return conn.execute(
+            f"SELECT * FROM listings WHERE {_UNPAID_SHOP_CLAIM} AND claim_warned = 0 "
+            f"AND {_CLAIM_AGE} >= ? AND {_CLAIM_AGE} < ?",
+            (hours - warn_before, hours),
+        ).fetchall()
+
+
+def mark_claim_warned(listing_id: int):
+    with get_conn() as conn:
+        conn.execute("UPDATE listings SET claim_warned = 1 WHERE id = ?", (listing_id,))
+
+
+def stale_unpaid_claims(hours: float):
+    with get_conn() as conn:
+        return conn.execute(
+            f"SELECT * FROM listings WHERE {_UNPAID_SHOP_CLAIM} AND {_CLAIM_AGE} >= ?",
+            (hours,),
+        ).fetchall()
+
+
+def release_unpaid_claim(listing_id: int, buyer_id: int, hours: float) -> list:
+    """Puts a stale unpaid claim back on sale and cancels the buyer's unpaid
+    invoices that covered it, in one transaction. The protection is checked
+    again inside the UPDATE, so payment proof sent at the last second wins.
+    Returns the cancelled invoice ids, or None if nothing was released."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"UPDATE listings SET status = 'open', claimed_by = NULL, "
+            f"claimed_by_name = NULL, agreed_price = NULL, claimed_at = NULL, "
+            f"claim_warned = 0 WHERE id = ? AND claimed_by = ? AND {_UNPAID_SHOP_CLAIM} "
+            f"AND {_CLAIM_AGE} >= ?",
+            (listing_id, buyer_id, hours),
+        )
+        if cur.rowcount == 0:
+            return None
+        rows = conn.execute(
+            "SELECT id FROM invoices WHERE user_id = ? AND status = 'unpaid' "
+            "AND ',' || listing_ids || ',' LIKE ?",
+            (buyer_id, f"%,{listing_id},%"),
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+        for inv_id in ids:
+            conn.execute("UPDATE invoices SET status = 'cancelled' WHERE id = ? "
+                         "AND status = 'unpaid'", (inv_id,))
+    return ids
+
+
+def restart_claim_clock(invoice) -> None:
+    """A rejected payment screenshot: the buyer gets a fresh 24 hours to fix it."""
+    ids = [int(x) for x in (invoice["listing_ids"] or "").split(",") if x.strip().isdigit()]
+    if not ids:
+        return
+    holes = ",".join("?" * len(ids))
+    with get_conn() as conn:
+        conn.execute(
+            f"UPDATE listings SET claimed_at = datetime('now'), claim_warned = 0 "
+            f"WHERE id IN ({holes}) AND status = 'claimed' AND claimed_by = ?",
+            (*ids, invoice["user_id"]),
+        )
 
 
 # ---------- listing expiry ----------

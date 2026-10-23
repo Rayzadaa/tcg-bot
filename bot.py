@@ -38,6 +38,7 @@ import shop
 import trading
 import wants
 from helpers import (
+    claim_release_hours,
     dm_or_redirect,
     esc,
     invite_contest_on,
@@ -51,7 +52,8 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Lines tagged [L] show only while member listings are on, [l] only once
-# they're retired (claim sales only), [I] only while the invite contest runs.
+# they're retired (claim sales only), [I] only while the invite contest runs,
+# [C] only while unpaid claims auto-release (/claimhours).
 HELP_TEXT = """🃏 <b>TCG Group Bot — what you can do</b>
 
 [L]<b>Trading</b> (right here in DM — one post per day, up to 10 cards per post)
@@ -88,6 +90,7 @@ Then in this chat:
 /invoice — choose delivery, get a PDF invoice + PayNow QR
 /address — save your shipping details
 /history — past paid invoices &amp; tracking numbers
+[C]Pay within {claimhours} hours of claiming — unpaid claims go back on sale.
 
 <b>Events &amp; giveaways</b>
 /events — upcoming events (tap RSVP on the group post)
@@ -143,6 +146,7 @@ ADMIN_HELP = """
 /setlogo — send your logo image captioned /setlogo (off to remove)
 /setpayment &lt;text&gt; — fallback payment instructions
 /reopen &lt;id&gt; — release a claim / reopen a listing
+/claimhours 24|off — pay-within deadline; unpaid claims go back on sale
 /claimtemplate — copy-paste template for posting a claim sale
 /requiretemplate on|off — enforce the claim-sales template (default on)
 /setup — link the bot to this group (run in group)
@@ -153,8 +157,9 @@ ADMIN_HELP = """
 
 def render_help(text: str) -> str:
     """Drops the lines of features this group has switched off (see tags above)."""
+    hours = claim_release_hours()
     shown = {"[L]": member_listings_on(), "[l]": not member_listings_on(),
-             "[I]": invite_contest_on()}
+             "[I]": invite_contest_on(), "[C]": hours is not None}
     out = []
     for line in text.split("\n"):
         tag = line[:3]
@@ -163,7 +168,7 @@ def render_help(text: str) -> str:
                 continue
             line = line[3:]
         out.append(line)
-    return "\n".join(out)
+    return "\n".join(out).replace("{claimhours}", str(hours))
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -307,6 +312,7 @@ async def post_init(application: Application):
     events.reschedule_all(application)
     application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
     application.job_queue.run_repeating(shop.reminder_job, interval=12 * 3600, first=900)
+    application.job_queue.run_repeating(shop.claim_release_job, interval=15 * 60, first=120)
     application.job_queue.run_daily(digest.digest_job, time=dtime(hour=10, tzinfo=config.TZ))
     application.job_queue.run_once(trading.add_claim_buttons_job, 60)
     logging.info("Reminders, listing expiry, payment reminders and digest scheduled.")

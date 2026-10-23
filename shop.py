@@ -16,6 +16,7 @@ Admins:
   /invoicepdf <id>  — a paid order's full invoice + shipping address (DM)
   /ship <invoice id> <tracking> [carrier] — mark shipped, buyer gets a DM
 """
+import asyncio
 import io
 import re
 from datetime import datetime
@@ -38,6 +39,7 @@ import rep
 import trading
 from helpers import (
     admin_only_notice,
+    claim_release_hours,
     display_name,
     dm_or_redirect,
     esc,
@@ -46,6 +48,7 @@ from helpers import (
     is_group_admin,
     local_time_label,
     mention,
+    topic_kwargs,
 )
 
 ADDRESS = 0  # conversation state
@@ -545,6 +548,7 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not db.set_invoice_status(invoice["id"], "unpaid", only_from=("submitted",)):
             await query.answer("Already handled.")
             return
+        db.restart_claim_clock(invoice)  # a fresh window to fix it, not an instant release
         await query.answer("Rejected.")
         try:
             await query.edit_message_text(f"❌ {ref} rejected — buyer notified.")
@@ -554,7 +558,9 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_message(
                 invoice["user_id"],
                 f"⚠️ Your payment for invoice {ref} wasn't approved. Please check "
-                f"the amount/reference and send a new screenshot, or contact an admin.",
+                f"the amount/reference and send a new screenshot, or contact an admin."
+                + (f"\n⏰ You have {claim_release_hours()} hours before the card goes "
+                   f"back on sale." if claim_release_hours() else ""),
             )
         except Exception:
             pass
@@ -878,7 +884,110 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE):
             continue
 
 
+# ---------- pay within 24 hours, or the card goes back on sale ----------
+
+CLAIM_WARN_BEFORE_HOURS = 4
+
+
+async def claim_release_job(context: ContextTypes.DEFAULT_TYPE):
+    """Every 15 minutes: remind buyers whose claim is close to its deadline,
+    then put claims with no payment proof past it back on sale."""
+    hours = claim_release_hours()
+    if hours is None:
+        return
+    warn_before = min(CLAIM_WARN_BEFORE_HOURS, hours / 2)
+    for listing in db.claims_needing_pay_reminder(hours, warn_before):
+        db.mark_claim_warned(listing["id"])
+        invoice = db.open_invoice(listing["claimed_by"])
+        step = (f"Pay invoice {invoice_no(invoice['id'])} and send your payment "
+                f"screenshot here." if invoice and invoice["status"] == "unpaid" else
+                "Send /invoice, pay, then send your payment screenshot here.")
+        try:
+            await context.bot.send_message(
+                listing["claimed_by"],
+                f"⏰ <b>About {warn_before:g} hours left to pay</b> for "
+                f"#{listing['id']} {esc(listing['card'])} "
+                f"({esc(listing['price_or_want'] or 'see the post')}).\n{step}\n\n"
+                f"If no payment screenshot arrives by then, the card goes back on sale.",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass  # never started the bot; the release still happens on time
+
+    released = []
+    for listing in db.stale_unpaid_claims(hours):
+        buyer, name = listing["claimed_by"], listing["claimed_by_name"]
+        cancelled = db.release_unpaid_claim(listing["id"], buyer, hours)
+        if cancelled is None:
+            continue  # payment proof arrived in the meantime
+        released.append((listing, name))
+        await trading.refresh_group_post(context, db.get_listing(listing["id"]))
+        note = (f"⌛ <b>Your claim on #{listing['id']} {esc(listing['card'])} was "
+                f"released</b> — no payment screenshot within {hours} hours, so it's "
+                f"back on sale.")
+        if cancelled:
+            note += f"\nInvoice {', '.join(invoice_no(i) for i in cancelled)} was cancelled."
+            if db.unpaid_claims(buyer):
+                note += " Your other claimed cards are still in /cart — send /invoice again."
+        try:
+            await context.bot.send_message(buyer, note, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await asyncio.sleep(3)  # Telegram allows ~20 messages a minute per group
+    if not released:
+        return
+
+    group_id = db.get_group_id()
+    cards = [f"• #{l['id']} {esc(l['card'])} — {esc(l['price_or_want'] or 'see post')}"
+             for l, _ in released[:10]]
+    if len(released) > 10:
+        cards.append(f"…and {len(released) - 10} more — see /listings")
+    if group_id:
+        try:
+            await context.bot.send_message(
+                group_id,
+                "🔓 <b>Back on sale</b> — unpaid claims released:\n" + "\n".join(cards)
+                + "\n\nTap 🛒 Claim on the card to grab it!",
+                parse_mode=ParseMode.HTML, **topic_kwargs("claimsales"),
+            )
+        except Exception:
+            pass
+    # admins see who let claims lapse — repeat offenders can get /strike or /ban
+    summary = "⌛ <b>Released unpaid claims</b>\n" + "\n".join(
+        f"• #{l['id']} {esc(l['card'])} — {mention(l['claimed_by'], n or 'buyer')}"
+        for l, n in released
+    )
+    for admin_id in set(await get_admin_ids(context)):
+        try:
+            await context.bot.send_message(admin_id, summary, parse_mode=ParseMode.HTML)
+        except Exception:
+            continue
+
+
+async def claimhours_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/claimhours 24 | off — how long buyers have to send payment proof."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Changing the payment deadline")
+        return
+    arg = context.args[0].lower() if context.args else ""
+    if arg == "off":
+        db.set_setting("claim_release_hours", "off")
+        text = ("Claims no longer auto-release — unpaid ones stay until you /reopen "
+                "them ✅")
+    elif arg.isdigit() and 2 <= int(arg) <= 168:
+        db.set_setting("claim_release_hours", arg)
+        text = (f"✅ Buyers now have {arg} hours to send payment proof; after that the "
+                f"card goes back on sale. They're reminded "
+                f"{min(CLAIM_WARN_BEFORE_HOURS, int(arg) / 2):g} hours before.")
+    else:
+        hours = claim_release_hours()
+        state = f"{hours} hours" if hours else "off"
+        text = f"Pay-or-release deadline: {state}. Usage: /claimhours 24 (2–168) | off"
+    await dm_or_redirect(update, context, text)
+
+
 def register(application):
+    application.add_handler(CommandHandler("claimhours", claimhours_cmd))
     address_conv = ConversationHandler(
         entry_points=[CommandHandler("address", address_cmd)],
         states={

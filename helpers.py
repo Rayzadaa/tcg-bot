@@ -73,6 +73,18 @@ def invite_contest_on() -> bool:
     return db.get_setting("invitecontest", "on") == "on"
 
 
+def claim_release_hours():
+    """Hours a claim-sales buyer has to send payment proof before the card goes
+    back on sale (default 24). None when /claimhours off."""
+    val = db.get_setting("claim_release_hours", "24")
+    if val == "off":
+        return None
+    try:
+        return max(2, int(val))
+    except ValueError:
+        return 24
+
+
 LISTINGS_CLOSED = (
     "🃏 <b>Member listings are closed</b> — WTS, WTB and trades have been retired, "
     "and the group is claim sales only now.\n\n"

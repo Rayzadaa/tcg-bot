@@ -1303,6 +1303,122 @@ async def test_retired_features():
     db.set_setting("postlimit", "on")
 
 
+async def test_claim_release():
+    section("Pay within 24 hours, or the card goes back on sale")
+    import bot as botmod
+
+    async def no_wait(_):
+        return None
+
+    real_asyncio, shop.asyncio = shop.asyncio, types.SimpleNamespace(sleep=no_wait)
+
+    def age(listing_id, hours):
+        with db.get_conn() as conn:
+            conn.execute("UPDATE listings SET claimed_at = datetime('now', ?) WHERE id = ?",
+                         (f"-{hours} hours", listing_id))
+
+    def shop_card(name, mid):
+        lid = db.add_listing(GROUP, "Admin Team", "sell", name, "PSA 10", "S$150", None,
+                             source="member", source_message_id=mid, shop=1)
+        db.set_listing_message(lid, mid + 1, source_message_id=mid)
+        return lid
+
+    try:
+        fresh_admin_cache()
+        late = shop_card("Late Payer Slab", 9100)
+        db.claim_listing(late, OTHER, "Bob")
+        check("a claim records when it was made", db.get_listing(late)["claimed_at"])
+        stale_inv = db.add_invoice(OTHER, "Bob", str(late), 150.0, "Meetup", 0.0, 150.0)
+        proof = shop_card("Paid Slab", 9110)
+        db.claim_listing(proof, BUYER, "Fernando")
+        proof_inv = db.add_invoice(BUYER, "Fernando", str(proof), 150.0, "Meetup", 0.0, 150.0)
+        db.set_invoice_status(proof_inv, "submitted")
+        member_deal = db.add_listing(SELLER, "Max", "sell", "Member Card", "NM", "S$40", None)
+        db.claim_listing(member_deal, OTHER, "Bob")
+        fresh = shop_card("Fresh Claim", 9120)
+        db.claim_listing(fresh, OTHER, "Bob")
+        for lid in (proof, member_deal):
+            age(lid, 30)
+
+        age(late, 21)
+        c = ctx()
+        await shop.claim_release_job(c)
+        check("the buyer is reminded 4 hours before the deadline",
+              any("hours left to pay" in t and f"#{late}" in t for t in c.bot.to_chat(OTHER))
+              and db.get_listing(late)["status"] == "claimed")
+        c = ctx()
+        await shop.claim_release_job(c)
+        check("...only once", not any("hours left" in t for t in c.bot.to_chat(OTHER)))
+
+        age(late, 25)
+        fresh_admin_cache()
+        c = ctx()
+        await shop.claim_release_job(c)
+        row = db.get_listing(late)
+        check("an unpaid claim goes back on sale after 24 hours",
+              row["status"] == "open" and row["claimed_by"] is None)
+        check("...its unpaid invoice is cancelled and the buyer is told",
+              db.get_invoice(stale_inv)["status"] == "cancelled"
+              and any("was released" in t for t in c.bot.to_chat(OTHER)))
+        check("...the card's 🛒 Claim button comes back",
+              any(mid == 9101 and "Tap <b>🛒 Claim</b>" in (t or "")
+                  for _, mid, t in c.bot.edits))
+        check("...the topic gets one 'back on sale' post, admins a summary",
+              sum("Back on sale" in t for t in c.bot.to_chat(GROUP)) == 1
+              and any("Released unpaid claims" in t and "Bob" in t
+                      for t in c.bot.to_chat(ADMIN_A)))
+        check("a claim with payment proof sent is never released",
+              db.get_listing(proof)["status"] == "claimed")
+        check("member-to-member deals are never auto-released",
+              db.get_listing(member_deal)["status"] == "claimed")
+        check("a fresh claim is left alone", db.get_listing(fresh)["status"] == "claimed")
+
+        # payment proof arriving at the very last moment wins the race
+        racer = shop_card("Last Second", 9130)
+        db.claim_listing(racer, OTHER, "Bob")
+        age(racer, 25)
+        picked = [r["id"] for r in db.stale_unpaid_claims(24)]
+        racer_inv = db.add_invoice(OTHER, "Bob", str(racer), 150.0, "Meetup", 0.0, 150.0)
+        db.set_invoice_status(racer_inv, "submitted")
+        check("payment proof sent at the last second still wins",
+              racer in picked and db.release_unpaid_claim(racer, OTHER, 24) is None
+              and db.get_listing(racer)["status"] == "claimed")
+
+        # a rejected screenshot gives the buyer a fresh window, not an instant release
+        fresh_admin_cache()
+        await tap(shop.pay_callback, ctx(), ADMIN_A, f"payok:{proof_inv}:no", "RyanAdmin")
+        c = ctx()
+        await shop.claim_release_job(c)
+        check("a rejected screenshot restarts the buyer's 24 hours",
+              db.get_invoice(proof_inv)["status"] == "unpaid"
+              and db.get_listing(proof)["status"] == "claimed")
+
+        check("the claim DM states the deadline",
+              "Pay within 24 hours" in trading.claim_instructions(OTHER))
+        u, _ = dm_update(OTHER, "/help", "Bob")
+        await botmod.start_cmd(u, ctx())
+        on_help = u.message.replies[0][0]
+        db.set_setting("claim_release_hours", "off")
+        age(fresh, 30)
+        await shop.claim_release_job(ctx())
+        u2, _ = dm_update(OTHER, "/help", "Bob")
+        await botmod.start_cmd(u2, ctx())
+        check("/claimhours off stops releases (and /help says so)",
+              db.get_listing(fresh)["status"] == "claimed"
+              and "Pay within 24 hours" in on_help
+              and "Pay within" not in u2.message.replies[0][0])
+        fresh_admin_cache()
+        cm = ctx(args=["off"])
+        um, mm = group_update(OTHER, text="/claimhours off", name="Bob")
+        db.set_setting("claim_release_hours", "24")
+        await shop.claimhours_cmd(um, cm)
+        check("members can't change the deadline",
+              mm.deleted and db.get_setting("claim_release_hours") == "24")
+    finally:
+        shop.asyncio = real_asyncio
+        db.set_setting("claim_release_hours", "24")
+
+
 async def main():
     setup_group()
     await test_claim_sales_and_checkout()
@@ -1314,6 +1430,7 @@ async def main():
     await test_bans()
     await test_security()
     await test_retired_features()
+    await test_claim_release()
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     failed = [name for name, ok, _ in RESULTS if not ok]

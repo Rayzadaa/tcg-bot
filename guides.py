@@ -35,6 +35,8 @@ GUIDES = {
         "• Start a chat with me first ({bot} → press <b>Start</b>) or I can't DM you.\n"
         "• Lost the payment info? DM me /paydetails.\n"
         "• A claim is a commitment to buy — no claim-and-ghost 🙅\n"
+        "• <b>Pay within 24 hours</b> — a claim with no payment screenshot by "
+        "then goes back on sale (you get a reminder 4 hours before).\n"
         "• Any other message here gets removed automatically.\n\n"
         "📜 Group /rules apply. Happy claiming!"
     ),

@@ -26,6 +26,7 @@ from helpers import (
     LISTINGS_CLOSED,
     OFFER_TEXT_RE,
     admin_only_notice,
+    claim_release_hours,
     display_name,
     dm_or_redirect,
     esc,
@@ -677,6 +678,10 @@ def claim_instructions(user_id: int) -> str:
         )
     lines.append("2️⃣ /invoice — choose delivery, get your invoice + PayNow QR")
     lines.append("3️⃣ Pay, then send your payment screenshot here for approval")
+    hours = claim_release_hours()
+    if hours:
+        lines.append(f"\n⏰ <b>Pay within {hours} hours</b> — a claim with no payment "
+                     f"screenshot by then goes back on sale.")
     lines.append("\n🛒 /cart shows everything you've claimed · /cancelpay to pay later")
     return "\n".join(lines)
 
