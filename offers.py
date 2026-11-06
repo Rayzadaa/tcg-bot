@@ -617,6 +617,9 @@ def register_offer_link(application):
             MessageHandler(filters.COMMAND, offer_link_cancel),
         ],
         conversation_timeout=10 * 60,
+        # tapping Offer on a second card restarts the flow for that card
+        # instead of being swallowed as a cancel
+        allow_reentry=True,
     ))
 
 

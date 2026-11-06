@@ -466,6 +466,49 @@ async def test_claim_and_offer_buttons():
     check("a plain /start still shows the help",
           any("what you can do" in t for t in NET.to(777)))
 
+    # the winner double-tapping must not be told they lost
+    card4, _ = await post_card("Card: Glaceon VMAX\nPrice: S$90")
+    post4 = db.get_listing(card4["id"])["message_id"]
+    await send(button(fer, f"buy:{card4['id']}", in_group_message=post4))
+    await send(button(fer, f"buy:{card4['id']}", in_group_message=post4))
+    check("the winner's double tap says the card is theirs, not taken",
+          any("already yours" in (a or "") for a in NET.answers())
+          and not any("someone else" in (a or "") for a in NET.answers()))
+
+    # tapping 💰 Offer on a second card switches to that card
+    card5, _ = await post_card("Card: Leafeon VMAX\nPrice: S$80")
+    card6, _ = await post_card("Card: Flareon VMAX\nPrice: S$70")
+    await send(private(ann, f"/start offer_{card5['id']}")[0])
+    await send(private(ann, f"/start offer_{card6['id']}")[0])
+    switched = any("Flareon" in t for t in NET.to(999001))
+    await send(private(ann, "65")[0])
+    check("a second 💰 Offer tap opens that card instead of cancelling",
+          switched and db.pending_offer(card6["id"], 999001) is not None
+          and db.pending_offer(card5["id"], 999001) is None)
+
+    # money sent after the 24-hour release is never silently dropped
+    card7, _ = await post_card("Card: Jolteon VMAX\nPrice: S$75")
+    await send(button(bob, f"buy:{card7['id']}",
+                      in_group_message=db.get_listing(card7["id"])["message_id"]))
+    late_inv = db.add_invoice(888, "Bob", str(card7["id"]), 75.0, "Meetup", 0.0, 75.0)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE listings SET claimed_at = datetime('now', '-25 hours') "
+                     "WHERE id = ?", (card7["id"],))
+    db.release_unpaid_claim(card7["id"], 888, 24)
+    screenshot, _ = private(bob, "x")
+    shot = screenshot["message"]
+    del shot["text"]
+    shot.pop("entities", None)
+    shot["photo"] = [{"file_id": "pay", "file_unique_id": "pay", "width": 9, "height": 9}]
+    await send(screenshot)
+    flagged = [t for t in NET.to(ADMIN_A) if "CANCELLED invoice" in t]
+    check("a late payment screenshot reaches the admins, flagged",
+          db.get_invoice(late_inv)["status"] == "cancelled" and flagged
+          and any(n == "forwardMessage" and int(p["chat_id"]) == ADMIN_A
+                  for n, p in NET.calls))
+    check("...and the buyer is told it's with the admins, not ignored",
+          any("sent your screenshot to the admins" in t for t in NET.to(888)))
+
     # cards posted before the buttons existed get them once, after deploy
     old_card = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Old Stock", "PSA 9",
                               "S$90", None, source="member", source_message_id=8999,

@@ -780,6 +780,18 @@ def seconds_since_submitted(invoice_id: int) -> float | None:
     return row["elapsed"] if row and row["elapsed"] is not None else None
 
 
+def recently_cancelled_invoice(user_id: int, days: int = 14):
+    """The member's latest cancelled invoice from the last couple of weeks —
+    a screenshot arriving for it is most likely money sent after the claim ran
+    out (or after an admin changed the card), not a random photo."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM invoices WHERE user_id = ? AND status = 'cancelled' "
+            "AND julianday('now') - julianday(created_at) <= ? ORDER BY id DESC LIMIT 1",
+            (user_id, days),
+        ).fetchone()
+
+
 def touch_invoice_submitted(invoice_id: int):
     with get_conn() as conn:
         conn.execute(

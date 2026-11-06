@@ -494,7 +494,10 @@ async def payment_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
     user = update.effective_user
     invoice = db.open_invoice(user.id)
     if invoice is None:
-        return  # a random photo, not a payment
+        lapsed = db.recently_cancelled_invoice(user.id)
+        if lapsed is not None:
+            await _late_payment(update, context, lapsed)
+        return  # otherwise a random photo, not a payment
     # a re-send is fine (a wrong screenshot happens), but it must not let one
     # buyer flood every admin's DM
     elapsed = db.seconds_since_submitted(invoice["id"])
@@ -527,6 +530,50 @@ async def payment_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 f"💰 Payment screenshot from {mention(user.id, display_name(user))} "
                 f"for invoice {ref} — ${invoice['total']:.2f} ({invoice['delivery']}).",
                 parse_mode=ParseMode.HTML, reply_markup=keyboard,
+            )
+        except Exception:
+            continue
+
+
+async def _late_payment(update: Update, context: ContextTypes.DEFAULT_TYPE, invoice):
+    """A screenshot for an invoice that was cancelled — the claim ran out, or an
+    admin changed the card — while the buyer still had its PayNow QR. Silently
+    dropping it would leave real money with no trail, so the admins get it,
+    flagged, and decide: honour it or refund. Nothing is approved here."""
+    user = update.effective_user
+    ref = invoice_no(invoice["id"])
+    elapsed = db.seconds_since_submitted(invoice["id"])
+    if elapsed is not None and elapsed < RESUBMIT_COOLDOWN_SECONDS:
+        await update.message.reply_text(
+            f"✅ Already with the admins — they'll get back to you about {ref}."
+        )
+        return
+    db.touch_invoice_submitted(invoice["id"])
+    await update.message.reply_text(
+        f"⚠️ Invoice {ref} had already been cancelled (its claim ran out of time, or "
+        f"the card changed), so I can't approve this one automatically.\n\n"
+        f"I've sent your screenshot to the admins — they'll sort out your card or a "
+        f"refund with you directly."
+    )
+    cards = ", ".join(f"#{l['id']} {esc(l['card'])}" for l in invoice_items(invoice))
+    admin_ids = set(await get_admin_ids(context))
+    owner = db.get_setting("owner_id")
+    if owner:
+        admin_ids.add(int(owner))
+    for admin_id in admin_ids:
+        try:
+            await context.bot.forward_message(
+                admin_id, update.effective_chat.id, update.message.message_id
+            )
+            await context.bot.send_message(
+                admin_id,
+                f"⚠️ <b>Payment for a CANCELLED invoice</b> — {ref}, "
+                f"${invoice['total']:.2f}, from {mention(user.id, display_name(user))}.\n"
+                f"🃏 {cards or 'cards no longer listed'}\n\n"
+                f"The claim was released or the invoice cancelled before this "
+                f"arrived. Check whether the card is still free — /reopen or "
+                f"/stock — and honour it or refund the buyer.",
+                parse_mode=ParseMode.HTML,
             )
         except Exception:
             continue
@@ -926,7 +973,9 @@ async def claim_release_job(context: ContextTypes.DEFAULT_TYPE):
                 f"released</b> — no payment screenshot within {hours} hours, so it's "
                 f"back on sale.")
         if cancelled:
-            note += f"\nInvoice {', '.join(invoice_no(i) for i in cancelled)} was cancelled."
+            note += (f"\nInvoice {', '.join(invoice_no(i) for i in cancelled)} was "
+                     f"cancelled. Already paid? Send your screenshot here and an admin "
+                     f"will sort it out.")
             if db.unpaid_claims(buyer):
                 note += " Your other claimed cards are still in /cart — send /invoice again."
         try:

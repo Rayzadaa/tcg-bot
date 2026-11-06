@@ -135,7 +135,9 @@ at the deadline the card goes back on sale (its 🛒 Claim button returns), any 
 invoice for it is cancelled, the buyer is told, the topic gets one "back on sale"
 post listing the released cards, and admins get a DM naming who let claims lapse.
 Once a screenshot is sent the claim is safe while admins review it; a rejected
-screenshot restarts the buyer's 24 hours. Claims already open when this shipped
+screenshot restarts the buyer's 24 hours. A screenshot that arrives after the
+invoice was cancelled (a late payment) is never dropped: the buyer is told and
+every admin gets it flagged as a payment for a cancelled invoice, to honour or refund. Claims already open when this shipped
 started their clock at deploy. Change it with `/claimhours <2–168>` or turn it off
 with `/claimhours off`.
 

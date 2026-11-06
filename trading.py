@@ -788,6 +788,11 @@ async def claim_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         listing["id"], user.id, display_name(user)
     ):
         listing = db.get_listing(listing["id"])
+        if listing["status"] == "claimed" and listing["claimed_by"] == user.id:
+            # a double tap — telling the winner they lost would cost the sale
+            await query.answer(f"✅ #{listing['id']} is already yours! Check my DM, or "
+                               f"send /cart for the next steps.", show_alert=True)
+            return
         await query.answer(
             f"Sorry — #{listing['id']} was just claimed by someone else."
             if listing["status"] == "claimed" else f"Sorry — #{listing['id']} is sold.",
