@@ -1,3 +1,26 @@
-python-telegram-bot[job-queue]>=21.6
-fpdf2>=2.7
-qrcode[pil]>=7.4
+# Exact versions, so every Railway build installs the same libraries that the
+# tests ran against (Python 3.12). Nothing upgrades by itself: a new release
+# can't break the bot between deploys.
+#
+# The weekly audit checks these versions for newly announced vulnerabilities
+# and fails if one turns up. To upgrade: change the version here, run
+#   python selftest.py && python dispatchtest.py
+# and deploy only if both pass.
+
+# --- what the bot uses directly ---
+python-telegram-bot[job-queue]==22.8
+fpdf2==2.9.0
+qrcode[pil]==8.2
+
+# --- what those pull in ---
+anyio==4.16.0
+APScheduler==3.11.3
+certifi==2026.10.23
+fonttools==4.68.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+pillow==13.0.0
+typing_extensions==4.16.0
+tzlocal==5.4.5

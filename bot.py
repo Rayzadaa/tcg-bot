@@ -11,7 +11,7 @@ import time
 import telegram
 from telegram import Update
 from telegram.constants import ParseMode
-from telegram.error import Conflict
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -89,7 +89,7 @@ Tap <b>🛒 Claim</b> under a card (or reply <b>claim</b>) — first claim wins!
 Then in this chat:
 /cart — your claimed items &amp; total
 /invoice — choose delivery, get a PDF invoice + PayNow QR
-/address — save your shipping details
+/address — save your shipping details (/deleteaddress removes them)
 /history — past paid invoices &amp; tracking numbers
 [C]Pay within {claimhours} hours of claiming — unpaid claims go back on sale.
 
@@ -148,6 +148,7 @@ ADMIN_HELP = """
 /setpayment &lt;text&gt; — fallback payment instructions
 /reopen &lt;id&gt; — release a claim / reopen a listing
 /claimhours 24|off — pay-within deadline; unpaid claims go back on sale
+/addresskeep 12|off — delete saved addresses after N months without an order
 /claimtemplate — copy-paste template for posting a claim sale
 /requiretemplate on|off — enforce the claim-sales template (default on)
 /setup — link the bot to this group (run in group)
@@ -247,9 +248,98 @@ _conflict = {"last": 0.0, "count": 0, "told_owner": 0.0}
 CONFLICTS_BEFORE_YIELDING = 3
 
 
+# ---------- error alerts to the owner ----------
+
+ALERT_REPEAT_SECONDS = 3600   # the same error is reported once an hour
+ALERT_MAX_PER_HOUR = 5        # and never more than this many alerts an hour
+_alerts = {"last": {}, "recent": []}
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _is_noise(error) -> bool:
+    """Things that go wrong on their own and fix themselves: a slow network,
+    Telegram asking us to slow down, a member who blocked the bot."""
+    if isinstance(error, (TimedOut, RetryAfter, Forbidden)):
+        return True
+    if isinstance(error, BadRequest):
+        text = str(error).lower()
+        return "not modified" in text or "query is too old" in text
+    return isinstance(error, NetworkError)
+
+
+def _where(error) -> str:
+    """file:line in the bot's own code where the error surfaced."""
+    spot = None
+    tb = error.__traceback__
+    while tb is not None:
+        filename = tb.tb_frame.f_code.co_filename
+        if os.path.dirname(os.path.abspath(filename)) == _HERE:
+            spot = f"{os.path.basename(filename)}:{tb.tb_lineno} in {tb.tb_frame.f_code.co_name}"
+        tb = tb.tb_next
+    return spot or "outside the bot's own code"
+
+
+def _doing(update, context) -> str:
+    """What was being handled — the kind of action only, never what the member
+    typed (a message can be someone's home address)."""
+    job = getattr(context, "job", None)
+    if job is not None:
+        return f"scheduled job {getattr(job, 'name', None) or 'unnamed'}"
+    if update is None or not hasattr(update, "effective_message"):
+        return "background work"
+    who = update.effective_user
+    by = f" from {esc(who.full_name)} (<code>{who.id}</code>)" if who else ""
+    if update.callback_query is not None:
+        kind = (update.callback_query.data or "").split(":")[0][:20]
+        return f"a button tap ({esc(kind)}){by}"
+    msg = update.effective_message
+    if msg is not None and msg.text and msg.text.startswith("/"):
+        return f"the command {esc(msg.text.split()[0].split('@')[0][:30])}{by}"
+    if msg is not None and (msg.photo or msg.document):
+        return f"a photo or file{by}"
+    return f"a message{by}"
+
+
+async def alert_owner(update, context) -> bool:
+    """DMs the owner a short note about an unexpected error. Rate limited, so a
+    bug that fires on every message can't flood them. True if one was sent."""
+    error = context.error
+    if error is None or _is_noise(error):
+        return False
+    owner = db.get_setting("owner_id")
+    if not owner:
+        return False
+    where = _where(error)
+    signature = f"{type(error).__name__}@{where}"
+    now = time.time()
+    _alerts["recent"] = [t for t in _alerts["recent"] if now - t < 3600]
+    if (now - _alerts["last"].get(signature, 0) < ALERT_REPEAT_SECONDS
+            or len(_alerts["recent"]) >= ALERT_MAX_PER_HOUR):
+        return False
+    _alerts["last"][signature] = now
+    _alerts["recent"].append(now)
+    try:
+        await context.bot.send_message(
+            int(owner),
+            f"🚨 <b>Something went wrong in the bot</b>\n\n"
+            f"<code>{esc(type(error).__name__)}: {esc(str(error)[:200])}</code>\n"
+            f"📍 {esc(where)}\n"
+            f"▶️ while handling {_doing(update, context)}\n"
+            f"🤖 build <code>{esc(BUILD)}</code>\n\n"
+            f"The bot is still running; that one action didn't finish. The full "
+            f"details are in Railway's logs. I won't repeat this same error for "
+            f"an hour.",
+            parse_mode=ParseMode.HTML,
+        )
+        return True
+    except Exception:
+        return False  # the owner hasn't started the bot, or Telegram is down
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     logging.error("Error while handling an update", exc_info=context.error)
     if not isinstance(context.error, Conflict):
+        await alert_owner(update, context)
         return
 
     # Conflict = a second process is polling this same token. Telegram tells us
@@ -324,6 +414,8 @@ async def post_init(application: Application):
     application.job_queue.run_repeating(trading.expiry_job, interval=6 * 3600, first=300)
     application.job_queue.run_repeating(shop.reminder_job, interval=12 * 3600, first=900)
     application.job_queue.run_repeating(shop.claim_release_job, interval=15 * 60, first=120)
+    application.job_queue.run_repeating(events.unpin_finished_job, interval=15 * 60, first=90)
+    application.job_queue.run_repeating(shop.address_cleanup_job, interval=24 * 3600, first=600)
     application.job_queue.run_daily(digest.digest_job, time=dtime(hour=10, tzinfo=config.TZ))
     application.job_queue.run_once(trading.add_claim_buttons_job, 60)
     logging.info("Reminders, listing expiry, payment reminders and digest scheduled.")

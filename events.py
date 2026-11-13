@@ -1,9 +1,11 @@
 """Events: /newevent flow (admins), RSVP buttons, reminders, /events list."""
+import asyncio
 import re
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
@@ -446,6 +448,15 @@ async def _apply_edit(update, context, **fields) -> int:
     if "event_time" in fields:
         _reschedule(context.application, event)
         group_id = db.get_group_id()
+        if group_id and event["unpinned"] and event["message_id"]:
+            # it had ended and been unpinned; with a new date it's live again
+            try:
+                await context.bot.pin_chat_message(
+                    group_id, event["message_id"], disable_notification=True
+                )
+                db.mark_event_unpinned(event_id, False)
+            except Exception:
+                pass  # pinning needs admin rights; fine without
         if group_id:  # attendees won't notice a silent edit of the pinned post
             await context.bot.send_message(
                 group_id,
@@ -557,6 +568,7 @@ async def cancelevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for job in context.application.job_queue.jobs():
         if job.name and job.name.startswith(f"event_{event_id}_"):
             job.schedule_removal()
+    await unpin_event(context, db.get_event(event_id))
 
     group_id = db.get_group_id()
     if group_id:
@@ -585,6 +597,42 @@ async def _reminder_job(context: ContextTypes.DEFAULT_TYPE):
         f"✅ {going} going so far — see the pinned post to RSVP.",
         parse_mode=ParseMode.HTML, **topic_kwargs("events"),
     )
+
+
+# ---------- unpinning finished events ----------
+
+# an event with no end time counts as over this long after it starts
+UNPIN_AFTER_START = timedelta(hours=6)
+
+
+def event_is_over(event, now=None) -> bool:
+    if event["status"] != "active":
+        return True  # cancelled
+    now = now or datetime.now(config.TZ)
+    return now >= (event_end_dt(event) or event_dt(event) + UNPIN_AFTER_START)
+
+
+async def unpin_event(context, event) -> bool:
+    """Takes one event's post off the pinned bar. True once it's dealt with."""
+    group_id = db.get_group_id()
+    if event is None or not event["message_id"] or event["unpinned"] or not group_id:
+        return False
+    try:
+        await context.bot.unpin_chat_message(group_id, message_id=event["message_id"])
+    except BadRequest:
+        pass  # already unpinned by hand, or the post was deleted — nothing left to do
+    except Exception:
+        return False  # network hiccup or missing rights: the next run tries again
+    db.mark_event_unpinned(event["id"])
+    return True
+
+
+async def unpin_finished_job(context: ContextTypes.DEFAULT_TYPE):
+    """Every 15 minutes: unpin events that have ended or been cancelled, so
+    old events don't sit at the top of the group."""
+    for event in db.events_still_pinned():
+        if event_is_over(event) and await unpin_event(context, event):
+            await asyncio.sleep(1)
 
 
 def schedule_reminders(application, event):

@@ -211,6 +211,15 @@ def init_db():
         event_cols = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
         if "end_time" not in event_cols:
             conn.execute("ALTER TABLE events ADD COLUMN end_time TEXT")
+        if "unpinned" not in event_cols:  # finished events get unpinned once
+            conn.execute("ALTER TABLE events ADD COLUMN unpinned INTEGER NOT NULL DEFAULT 0")
+
+        address_cols = [r["name"] for r in conn.execute("PRAGMA table_info(addresses)")]
+        if "updated_at" not in address_cols:
+            # the keep-for-N-months clock. Addresses already saved start it now,
+            # so none is removed the moment this ships
+            conn.execute("ALTER TABLE addresses ADD COLUMN updated_at TEXT")
+            conn.execute("UPDATE addresses SET updated_at = datetime('now')")
 
         invoice_cols = [r["name"] for r in conn.execute("PRAGMA table_info(invoices)")]
         if "submitted_at" not in invoice_cols:  # throttles payment-proof re-sends
@@ -618,10 +627,50 @@ def invite_rank(user_id: int, season_start=None) -> int | None:
 def save_address(user_id: int, text: str):
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO addresses (user_id, text) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET text = excluded.text",
+            "INSERT INTO addresses (user_id, text, updated_at) VALUES (?, ?, datetime('now')) "
+            "ON CONFLICT(user_id) DO UPDATE SET text = excluded.text, "
+            "updated_at = datetime('now')",
             (user_id, text),
         )
+
+
+# an order that still needs the buyer's address: not yet paid for, or paid in
+# the last 30 days with no tracking number (meetups never get one)
+_NEEDS_ADDRESS = (
+    "user_id = ? AND (status IN ('unpaid', 'submitted') OR (status = 'paid' "
+    "AND tracking IS NULL AND julianday('now') - julianday(created_at) <= 30))"
+)
+
+
+def orders_needing_address(user_id: int):
+    with get_conn() as conn:
+        return conn.execute(
+            f"SELECT * FROM invoices WHERE {_NEEDS_ADDRESS} ORDER BY id", (user_id,)
+        ).fetchall()
+
+
+def delete_address(user_id: int) -> bool:
+    with get_conn() as conn:
+        return conn.execute(
+            "DELETE FROM addresses WHERE user_id = ?", (user_id,)
+        ).rowcount > 0
+
+
+def purge_stale_addresses(months: int) -> int:
+    """Deletes addresses nobody has needed for `months`: not saved or changed,
+    no invoice, in that time — and nothing open or claimed right now."""
+    days = months * 30.44
+    with get_conn() as conn:
+        return conn.execute(
+            "DELETE FROM addresses WHERE julianday('now') - "
+            "julianday(COALESCE(updated_at, datetime('now'))) > ? "
+            "AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = addresses.user_id "
+            "AND (i.status IN ('unpaid', 'submitted') "
+            "OR julianday('now') - julianday(i.created_at) <= ?)) "
+            "AND NOT EXISTS (SELECT 1 FROM listings l WHERE l.claimed_by = addresses.user_id "
+            "AND l.status = 'claimed')",
+            (days, days),
+        ).rowcount
 
 
 def get_address(user_id: int) -> str | None:
@@ -1051,6 +1100,17 @@ def purge_member_data(user_id: int) -> dict:
             (user_id,),
         ).rowcount
         conn.execute("DELETE FROM invite_links WHERE user_id = ?", (user_id,))
+        # their shipping details go too — unless an order they've paid for
+        # still has to be posted, in which case the admins need them
+        owed = conn.execute(
+            f"SELECT 1 FROM invoices WHERE {_NEEDS_ADDRESS}", (user_id,)
+        ).fetchone()
+        counts["address_kept"] = bool(owed) and conn.execute(
+            "SELECT 1 FROM addresses WHERE user_id = ?", (user_id,)
+        ).fetchone() is not None
+        counts["address"] = 0 if owed else conn.execute(
+            "DELETE FROM addresses WHERE user_id = ?", (user_id,)
+        ).rowcount
     return counts
 
 
@@ -1153,6 +1213,21 @@ def active_events():
         return conn.execute(
             "SELECT * FROM events WHERE status = 'active' ORDER BY event_time"
         ).fetchall()
+
+
+def events_still_pinned():
+    """Events whose group post was pinned and hasn't been unpinned yet."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM events WHERE message_id IS NOT NULL AND unpinned = 0 "
+            "ORDER BY event_time"
+        ).fetchall()
+
+
+def mark_event_unpinned(event_id: int, unpinned: bool = True):
+    with get_conn() as conn:
+        conn.execute("UPDATE events SET unpinned = ? WHERE id = ?",
+                     (1 if unpinned else 0, event_id))
 
 
 def cancel_event(event_id: int):

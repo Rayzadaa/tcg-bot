@@ -372,6 +372,11 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🔁 {counts['claims']} claim(s) released back on sale\n"
         f"🤝 {counts['invites']} invite credit(s) voided"
     )
+    if counts["address"]:
+        summary += "\n🏠 Their saved shipping address was deleted"
+    elif counts["address_kept"]:
+        summary += ("\n🏠 Their shipping address is kept for now — a paid order "
+                    "still has to be posted")
     if counts["paid_kept"]:
         summary += (
             f"\n\n💵 {counts['paid_kept']} card(s) they had already <b>paid</b> for "

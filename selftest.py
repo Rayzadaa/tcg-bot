@@ -72,6 +72,7 @@ class FakeBot:
         self.admins = admins
         self.sent, self.edits, self.deleted, self.docs, self.photos = [], [], [], [], []
         self.forwards, self.pins, self.banned, self.restricted = [], [], [], []
+        self.unpins, self.unpin_fails = [], {}
         self._mid = 5000
 
     def _next(self):
@@ -112,6 +113,11 @@ class FakeBot:
 
     async def pin_chat_message(self, chat_id, message_id, **kw):
         self.pins.append(message_id)
+
+    async def unpin_chat_message(self, chat_id, message_id=None, **kw):
+        if message_id in self.unpin_fails:
+            raise self.unpin_fails[message_id]
+        self.unpins.append(message_id)
 
     async def ban_chat_member(self, chat_id, user_id, **kw):
         self.banned.append(user_id)
@@ -1475,6 +1481,184 @@ async def test_claim_release():
         db.set_setting("claim_release_hours", "24")
 
 
+async def test_housekeeping():
+    """Error alerts, deleting addresses, unpinning finished events."""
+    import bot as botmod
+    from datetime import datetime, timedelta
+    from telegram.error import BadRequest, TimedOut
+
+    section("Error alerts to the owner")
+
+    def boom(kind):
+        try:
+            raise kind("name 'group_id' is not defined")
+        except Exception as exc:  # carries a traceback into this folder's code
+            return exc
+
+    def error_ctx(error, bot=None, job=None):
+        return types.SimpleNamespace(error=error, bot=bot or FakeBot(), job=job)
+
+    botmod._alerts["last"].clear()
+    botmod._alerts["recent"].clear()
+    secret = "Blk 123 Bedok North Ave 4 #05-678"
+    upd, _ = dm_update(OTHER, secret, "Bob")
+    upd.callback_query = None
+    c = error_ctx(boom(NameError))
+    await botmod.on_error(upd, c)
+    alert = " ".join(c.bot.to_chat(ADMIN_A))
+    check("an unexpected error DMs the owner what broke and where",
+          "NameError" in alert and "selftest.py:" in alert and "a message" in alert)
+    check("...without the member's message in it", secret not in alert and "Bedok" not in alert)
+
+    c2 = error_ctx(boom(NameError))
+    await botmod.on_error(upd, c2)
+    check("the same error isn't reported again within the hour", not c2.bot.sent)
+
+    c3 = error_ctx(boom(TimedOut))
+    await botmod.on_error(upd, c3)
+    c4 = error_ctx(BadRequest("Message is not modified"))
+    await botmod.on_error(upd, c4)
+    check("network hiccups and harmless Telegram replies don't raise alerts",
+          not c3.bot.sent and not c4.bot.sent)
+
+    c5 = error_ctx(boom(KeyError), job=types.SimpleNamespace(name="claim_release_job"))
+    await botmod.on_error(None, c5)
+    check("a failing scheduled job is reported by name",
+          any("scheduled job claim_release_job" in t for t in c5.bot.to_chat(ADMIN_A)))
+
+    flood = FakeBot()
+    for kind in (ValueError, TypeError, IndexError, ZeroDivisionError, AttributeError,
+                 RuntimeError, LookupError):
+        await botmod.on_error(upd, error_ctx(boom(kind), bot=flood))
+    check("a burst of different errors is capped at 5 alerts an hour",
+          len(flood.sent) == botmod.ALERT_MAX_PER_HOUR - 2)  # 2 already sent above
+    botmod._alerts["last"].clear()
+    botmod._alerts["recent"].clear()
+
+    section("Deleting saved addresses")
+    MEMBER, DORMANT, ACTIVE, BUSY = 6101, 6102, 6103, 6104
+
+    def backdate(user_id, months):
+        with db.get_conn() as conn:
+            conn.execute("UPDATE addresses SET updated_at = datetime('now', ?) "
+                         "WHERE user_id = ?", (f"-{int(months * 31)} days", user_id))
+
+    db.save_address(MEMBER, "Name: A\nPostal: 1")
+    u, _ = dm_update(MEMBER, "/deleteaddress", "Ann")
+    await shop.deleteaddress_cmd(u, ctx())
+    check("/deleteaddress removes the member's saved address",
+          db.get_address(MEMBER) is None and "deleted" in u.message.replies[0][0])
+    u, _ = dm_update(MEMBER, "/deleteaddress", "Ann")
+    await shop.deleteaddress_cmd(u, ctx())
+    check("...and says so when there's nothing saved",
+          "don't have an address" in u.message.replies[0][0])
+
+    db.save_address(BUSY, "Name: B\nPostal: 2")
+    order = db.add_invoice(BUSY, "Ben", "1", 10.0, "Mail", 2.0, 12.0)
+    u, _ = dm_update(BUSY, "/deleteaddress", "Ben")
+    await shop.deleteaddress_cmd(u, ctx())
+    warned = db.get_address(BUSY) is not None and "order in progress" in u.message.replies[0][0]
+    u, _ = dm_update(BUSY, "/deleteaddress confirm", "Ben")
+    await shop.deleteaddress_cmd(u, ctx(args=["confirm"]))
+    check("an order in progress asks for confirmation first, then deletes",
+          warned and db.get_address(BUSY) is None)
+
+    db.save_address(DORMANT, "Name: D\nPostal: 3")
+    db.save_address(ACTIVE, "Name: E\nPostal: 4")
+    db.save_address(BUSY, "Name: B\nPostal: 2")       # still has the open order
+    for uid in (DORMANT, ACTIVE, BUSY):
+        backdate(uid, 13)
+    recent = db.add_invoice(ACTIVE, "Eve", "1", 10.0, "Meetup", 0.0, 10.0)
+    db.set_invoice_status(recent, "paid", only_from=("unpaid",))
+    await shop.address_cleanup_job(ctx())
+    check("an address unused for 12 months is deleted automatically",
+          db.get_address(DORMANT) is None)
+    check("...but not a recent buyer's, or one with an order in progress",
+          db.get_address(ACTIVE) is not None and db.get_address(BUSY) is not None)
+
+    db.save_address(DORMANT, "Name: D\nPostal: 3")
+    backdate(DORMANT, 13)
+    db.set_setting("address_keep_months", "off")
+    await shop.address_cleanup_job(ctx())
+    kept_when_off = db.get_address(DORMANT) is not None
+    fresh_admin_cache()
+    um, mm = group_update(OTHER, text="/addresskeep 1", name="Bob")
+    await shop.addresskeep_cmd(um, ctx(args=["1"]))
+    check("/addresskeep off keeps them; members can't change it",
+          kept_when_off and mm.deleted and db.get_setting("address_keep_months") == "off")
+    db.set_setting("address_keep_months", "12")
+    db.set_invoice_status(order, "cancelled")
+
+    # a ban removes the address — unless a paid order still has to be posted
+    GONE, OWED = 6201, 6202
+    db.save_address(GONE, "Name: G\nPostal: 5")
+    db.save_address(OWED, "Name: O\nPostal: 6")
+    owed_inv = db.add_invoice(OWED, "Olly", "1", 50.0, "Mail", 2.0, 52.0)
+    db.set_invoice_status(owed_inv, "paid", only_from=("unpaid",))
+    gone, owed = db.purge_member_data(GONE), db.purge_member_data(OWED)
+    check("a ban deletes the address, unless a paid order still needs posting",
+          db.get_address(GONE) is None and gone["address"] == 1
+          and db.get_address(OWED) is not None and owed["address_kept"])
+
+    section("Unpinning finished events")
+    now = datetime.now(config.TZ)
+
+    def event(title, start, end=None, mid=None):
+        fmt = "%Y-%m-%d %H:%M"
+        eid = db.add_event(title, start.strftime(fmt), "Expo", "", ADMIN_A,
+                           end_time=end.strftime(fmt) if end else None)
+        db.set_event_message(eid, mid)
+        return eid
+
+    for old in db.events_still_pinned():  # events left by earlier sections
+        db.mark_event_unpinned(old["id"])
+    ended = event("Ended", now - timedelta(days=2), now - timedelta(days=1), 8801)
+    running = event("Running", now - timedelta(hours=1), now + timedelta(hours=3), 8802)
+    upcoming = event("Upcoming", now + timedelta(days=3), None, 8803)
+    no_end_old = event("No end, long ago", now - timedelta(hours=7), None, 8804)
+    no_end_new = event("No end, just started", now - timedelta(hours=1), None, 8805)
+    removed_by_hand = event("Unpinned by an admin", now - timedelta(days=3), None, 8806)
+
+    real_asyncio, events.asyncio = events.asyncio, types.SimpleNamespace(
+        sleep=lambda s: asyncio.sleep(0))
+    try:
+        c = ctx()
+        c.bot.unpin_fails[8806] = BadRequest("Message to unpin not found")
+        await events.unpin_finished_job(c)
+        check("events that have ended are unpinned",
+              set(c.bot.unpins) == {8801, 8804})
+        check("running and upcoming events stay pinned",
+              8802 not in c.bot.unpins and 8803 not in c.bot.unpins
+              and 8805 not in c.bot.unpins)
+        c2 = ctx()
+        await events.unpin_finished_job(c2)
+        check("each event is unpinned only once (even one already unpinned by hand)",
+              not c2.bot.unpins and db.get_event(removed_by_hand)["unpinned"] == 1)
+
+        fresh_admin_cache()
+        quiet_jobs = types.SimpleNamespace(jobs=lambda: [], run_once=lambda *a, **k: None)
+        c3 = ctx(args=[str(upcoming)])
+        c3.application = types.SimpleNamespace(job_queue=quiet_jobs)
+        u3, _ = dm_update(ADMIN_A, f"/cancelevent {upcoming}", "RyanAdmin")
+        await events.cancelevent_cmd(u3, c3)
+        check("cancelling an event unpins it straight away", 8803 in c3.bot.unpins)
+
+        # an ended event given a new date goes back on the pinned bar
+        c4 = ctx(user_data={"edit_id": ended})
+        c4.application = types.SimpleNamespace(job_queue=quiet_jobs)
+        u4, _ = dm_update(ADMIN_A, "x", "RyanAdmin")
+        await events._apply_edit(
+            u4, c4, event_time=(now + timedelta(days=5)).strftime("%Y-%m-%d %H:%M"),
+            end_time=None)
+        check("an ended event moved to a new date is pinned again",
+              8801 in c4.bot.pins and db.get_event(ended)["unpinned"] == 0)
+    finally:
+        events.asyncio = real_asyncio
+    for eid in (ended, running, no_end_new):
+        db.cancel_event(eid)
+        db.mark_event_unpinned(eid)
+
+
 async def main():
     setup_group()
     await test_claim_sales_and_checkout()
@@ -1487,6 +1671,7 @@ async def main():
     await test_security()
     await test_retired_features()
     await test_claim_release()
+    await test_housekeeping()
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     failed = [name for name, ok, _ in RESULTS if not ok]

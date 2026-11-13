@@ -57,6 +57,8 @@ Both come back with `on` (`/memberlistings on` then `/settopic` the new topics;
 | `/listings`, `/search <text>` | anyone | anywhere | browse open listings (answered by DM from the group) |
 | `/guide [wts\|wtb\|trade\|claimsales\|events\|giveaway]` | anyone | anywhere | topic how-to guides, by DM |
 | `/report [reason]` | anyone | reply to a post, or DM | scam/bait report DM'd to all admins with forwarded evidence; command is deleted so the reporter stays anonymous |
+| `/deleteaddress` | anyone | DM | removes your saved shipping address; with an order in progress it asks for `/deleteaddress confirm` first |
+| `/addresskeep <months>\|off` | admins | anywhere | a saved address is deleted automatically after this many months without an order (default 12); never while an order is in progress |
 | `/cart`, `/invoice`, `/address`, `/history`, `/cancelpay` | anyone | DM | claim-sales checkout: cart with totals, delivery choice, PDF invoice + PayNow QR, payment-screenshot approval, past invoices |
 | `/stock` | admins | anywhere (answered in DM) | every live claim-sales card with ✏️ Edit / Mark-as-sold buttons; any admin may edit any shop card, including claimed ones (the buyer is notified and an unpaid invoice is cancelled) |
 | `/orders`, `/ship <id> <tracking> [carrier]` | admins | anywhere | invoice overview; mark shipped (buyer gets a tracking DM) |
@@ -165,6 +167,18 @@ and any admin can tap "Mark as sold" or use `/reopen` on them.
 Event reminders are posted to the group 24 hours and 2 hours before start,
 and survive bot restarts.
 
+A finished event is **unpinned automatically** — at its end time, or 6 hours after
+the start if it has none — and a cancelled one straight away. An ended event given a
+new date with `/editevent` is pinned again.
+
+### Error alerts
+
+When something in the bot crashes, the owner (whoever ran `/setup` first) gets a DM
+with the error, where in the code it happened and what kind of action triggered it
+(a command name, a button, a scheduled job) — not the member's message. The same
+error is reported once an hour, at most 5 alerts an hour, and network hiccups are
+ignored. Full details stay in Railway's logs.
+
 ## Data
 
 Everything is stored in `tcgbot.db` (SQLite) next to the bot (or at `DB_PATH` if set).
@@ -182,5 +196,8 @@ The bot reads env vars when present, so no config.json is needed in the cloud:
 
 Steps: create a Railway project from this GitHub repo → add a **volume** mounted at
 `/data` → set the variables above → deploy. The `Procfile` makes it run as a worker.
-Every push to `master` auto-redeploys. **Run only one instance at a time** — two
+Every push to `master` auto-redeploys. `requirements.txt` pins exact library
+versions, so a deploy always installs what the tests ran against; the weekly audit
+fails if a pinned version gets a known vulnerability, and upgrading is a deliberate
+edit of that file. **Run only one instance at a time** — two
 copies polling the same token conflict (stop the local PC bot once cloud is live).

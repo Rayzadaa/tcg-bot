@@ -18,6 +18,7 @@ Admins:
 """
 import asyncio
 import io
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
@@ -169,7 +170,8 @@ async def address_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         )
         return ConversationHandler.END
     current = db.get_address(update.effective_user.id)
-    intro = f"📮 Your saved address:\n{current}\n\nSend a new one to replace it, or /cancel.\n\n" \
+    intro = (f"📮 Your saved address:\n{current}\n\nSend a new one to replace it, "
+             f"/cancel to keep it, or /deleteaddress to remove it.\n\n") \
         if current else "📮 Please send your shipping details in this format:\n\n"
     await update.message.reply_text(
         intro +
@@ -188,7 +190,9 @@ async def address_got(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         return ADDRESS
     db.save_address(update.effective_user.id, text[:500])
     await update.message.reply_text(
-        "✅ Address saved! It'll appear on your invoices and shipping updates."
+        "✅ Address saved! It'll appear on your invoices and shipping updates.\n"
+        "Only you and the admins shipping your order see it — /deleteaddress "
+        "removes it anytime."
     )
     return ConversationHandler.END
 
@@ -935,6 +939,78 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE):
             continue
 
 
+# ---------- deleting saved addresses ----------
+
+def address_keep_months():
+    """Saved addresses are removed after this many months without an order
+    (default 12). None when /addresskeep off."""
+    val = db.get_setting("address_keep_months", "12")
+    if val == "off":
+        return None
+    try:
+        return max(1, int(val))
+    except ValueError:
+        return 12
+
+
+async def deleteaddress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/deleteaddress — a member removes their own saved shipping details."""
+    user = update.effective_user
+    if db.get_address(user.id) is None:
+        await dm_or_redirect(update, context, "🏠 I don't have an address saved for you.")
+        return
+    waiting = db.orders_needing_address(user.id)
+    confirmed = bool(context.args) and context.args[0].lower() == "confirm"
+    if waiting and not confirmed:
+        refs = ", ".join(invoice_no(i["id"]) for i in waiting)
+        await dm_or_redirect(
+            update, context,
+            f"⚠️ You have an order in progress ({refs}) — the admins need your "
+            f"address to send it.\n\n"
+            f"To delete it anyway, send <b>/deleteaddress confirm</b>. You'd then "
+            f"need to arrange delivery with an admin directly.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    db.delete_address(user.id)
+    await dm_or_redirect(
+        update, context,
+        "🗑 Your saved address is deleted — I no longer hold it.\n"
+        "Send /address again before your next order ships.",
+    )
+
+
+async def address_cleanup_job(context: ContextTypes.DEFAULT_TYPE):
+    """Daily: addresses nobody has needed for months aren't kept around."""
+    months = address_keep_months()
+    if months is None:
+        return
+    removed = db.purge_stale_addresses(months)
+    if removed:
+        logging.info("Removed %d saved address(es) unused for %d months", removed, months)
+
+
+async def addresskeep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/addresskeep 12 | off — how long unused saved addresses are kept."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Changing how long addresses are kept")
+        return
+    arg = context.args[0].lower() if context.args else ""
+    if arg == "off":
+        db.set_setting("address_keep_months", "off")
+        text = ("Saved addresses are now kept until the member deletes them "
+                "(/deleteaddress) ✅")
+    elif arg.isdigit() and 1 <= int(arg) <= 60:
+        db.set_setting("address_keep_months", arg)
+        text = (f"✅ A saved address is now deleted after {arg} months without an "
+                f"order. Members with an order in progress are never affected.")
+    else:
+        months = address_keep_months()
+        state = f"{months} months without an order" if months else "off (kept until deleted)"
+        text = f"Saved addresses are deleted after: {state}. Usage: /addresskeep 12 (1–60) | off"
+    await dm_or_redirect(update, context, text)
+
+
 # ---------- pay within 24 hours, or the card goes back on sale ----------
 
 CLAIM_WARN_BEFORE_HOURS = 4
@@ -1041,6 +1117,14 @@ async def claimhours_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def register(application):
     application.add_handler(CommandHandler("claimhours", claimhours_cmd))
+    application.add_handler(CommandHandler("addresskeep", addresskeep_cmd))
+
+    async def delete_from_prompt(update, context) -> int:
+        # /deleteaddress sent at the /address prompt also closes the prompt, so
+        # their next message isn't taken as a new address
+        await deleteaddress_cmd(update, context)
+        return ConversationHandler.END
+
     address_conv = ConversationHandler(
         entry_points=[CommandHandler("address", address_cmd)],
         states={
@@ -1048,11 +1132,13 @@ def register(application):
         },
         fallbacks=[
             CommandHandler("cancel", address_cancel),
+            CommandHandler("deleteaddress", delete_from_prompt),
             MessageHandler(filters.COMMAND, address_cancel),
         ],
         conversation_timeout=15 * 60,
     )
     application.add_handler(address_conv)
+    application.add_handler(CommandHandler("deleteaddress", deleteaddress_cmd))
     application.add_handler(CommandHandler("cart", cart_cmd))
     application.add_handler(CommandHandler("invoice", invoice_cmd))
     application.add_handler(CommandHandler("cancelpay", cancelpay_cmd))

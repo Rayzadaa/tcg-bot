@@ -560,6 +560,29 @@ async def test_ban_through_dispatch():
           any("no longer use" in (a or "") for a in NET.answers()))
 
 
+async def test_error_alert():
+    """A handler that crashes in production: the owner hears about it."""
+    section("Error alerts, end to end")
+    from telegram.ext import CommandHandler
+
+    async def explode(update, context):
+        raise ValueError("deliberate test failure")
+
+    APP.add_handler(CommandHandler("explode", explode), group=-3)
+    APP.add_error_handler(botmod.on_error)
+    botmod._alerts["last"].clear()
+    botmod._alerts["recent"].clear()
+    secret = "/explode Blk 123 Bedok North Ave 4"
+    await send(private(USERS[888], secret)[0])
+    alert = " ".join(NET.to(ADMIN_A))
+    check("a crashing handler DMs the owner the error, place and command",
+          "ValueError: deliberate test failure" in alert
+          and "dispatchtest.py:" in alert and "the command /explode" in alert)
+    check("...but not what the member typed after the command", "Bedok" not in alert)
+    await send(private(USERS[888], "/explode")[0])
+    check("...and only once for the same error", not NET.to(ADMIN_A))
+
+
 async def main():
     await boot()
     await test_edits()
@@ -570,6 +593,7 @@ async def main():
 
     check("no handler raised an error anywhere", not ERRORS,
           ERRORS[0].strip().splitlines()[-1] if ERRORS else "")
+    await test_error_alert()
     passed = sum(ok for _, ok in RESULTS)
     print("\n" + "=" * 60)
     print(f"DISPATCH TEST: {passed}/{len(RESULTS)} checks passed")
