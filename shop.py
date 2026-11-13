@@ -48,6 +48,7 @@ from helpers import (
     is_group_admin,
     local_time_label,
     mention,
+    read_amount,
     topic_kwargs,
 )
 
@@ -88,16 +89,19 @@ def normalise_logo(src: Path, dest: Path) -> str | None:
     return None
 
 
-_PRICE_RE = re.compile(r"(?:s?\$|sgd)\s*(\d+(?:\.\d{1,2})?)", re.I)
-
-
 def listing_price(listing) -> float | None:
+    """What a buyer is charged for a card, or None when that can't be read for
+    certain — the cart then shows "price TBC" and invoicing waits for an admin."""
     if "agreed_price" in listing.keys() and listing["agreed_price"] is not None:
         return float(listing["agreed_price"])  # negotiated via an accepted offer
-    for field in (listing["price_or_want"], listing["card"], listing["details"]):
-        m = _PRICE_RE.search(field or "")
-        if m:
-            return float(m.group(1))
+    price_field = listing["price_or_want"] or ""
+    if re.search(r"\d", price_field):
+        # the price line has a number: it decides, even bare ("95" set via /stock)
+        return read_amount(price_field, bare_ok=True)
+    for field in (listing["card"], listing["details"]):
+        value = read_amount(field)
+        if value is not None:
+            return value
     return None
 
 

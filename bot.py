@@ -15,6 +15,7 @@ from telegram.error import Conflict
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -223,6 +224,16 @@ EDITS_TO_IGNORE = filters.UpdateType.EDITED_MESSAGE & (
 )
 
 
+async def stale_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Registered last: a tap nothing else handled. Usually a menu from a
+    conversation that timed out or was cut off by a restart (every deploy is
+    one) — without an answer the button just spins on the member's phone."""
+    await update.callback_query.answer(
+        "This button has expired — send the command again to get a fresh one.",
+        show_alert=True,
+    )
+
+
 async def unknown_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """DM-only, registered last: fires when no other handler knew the command."""
     await update.message.reply_text(
@@ -341,6 +352,7 @@ def register_all(application):
     application.add_handler(
         MessageHandler(filters.COMMAND & filters.ChatType.PRIVATE, unknown_cmd)
     )
+    application.add_handler(CallbackQueryHandler(stale_button))
 
 
 def main():

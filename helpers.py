@@ -32,10 +32,43 @@ def local_time_label(utc_str: str) -> str:
         return f"{local.strftime('%d %b %Y, %I:%M %p')} {label}".strip()
     return utc_str or ""
 
-# plain-text "Offer 90" / "offer $90.50" replies, optionally "Offer 90 #12"
-# to pick one card out of a multi-card post
+# One way to read an amount, used for prices, carts and offers alike:
+# 110 · 110.50 · 1,200 · 12,000.50 · 1.2k
+AMOUNT = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)(?:k\b)?"
+_CURRENCY_AMOUNT_RE = re.compile(r"(?:s?\$|sgd)\s*(" + AMOUNT + ")", re.I)
+_BARE_AMOUNT_RE = re.compile("(" + AMOUNT + ")", re.I)
+# what may NOT follow a number we just read: more digits ("1,2000"), a
+# stray separator ("1.234", "1,2") or a spaced group ("1 200")
+_RUNS_ON_RE = re.compile(r"\d|[.,]\d| \d{3}(?!\d)")
+
+
+def amount_value(token: str) -> float:
+    """'1,200' -> 1200.0, '1.2k' -> 1200.0"""
+    token = token.replace(",", "")
+    return float(token[:-1]) * 1000 if token[-1] in "kK" else float(token)
+
+
+def read_amount(text: str, bare_ok: bool = False):
+    """The dollar amount in a piece of text, or None if there isn't one that
+    can be read with certainty. Prefers a number marked $ / S$ / SGD; with
+    bare_ok (the text IS a price field) a plain number counts too.
+
+    A number that runs on in a way this can't parse returns None instead of
+    its first few digits — "S$1,200" used to be charged as $1.00."""
+    text = text or ""
+    m = _CURRENCY_AMOUNT_RE.search(text)
+    if m is None and bare_ok:
+        m = _BARE_AMOUNT_RE.search(text)
+    if m is None or _RUNS_ON_RE.match(text, m.end()):
+        return None
+    value = amount_value(m.group(1))
+    return value if value > 0 else None
+
+
+# plain-text "Offer 90" / "offer $90.50" / "Offer 1,200" replies, optionally
+# "Offer 90 #12" to pick one card out of a multi-card post
 OFFER_TEXT_RE = re.compile(
-    r"^offers?\s+s?\$?\s*(\d+(?:\.\d{1,2})?)\s*(?:#\s*\d+)?\s*$", re.I
+    r"^offers?\s+s?\$?\s*(" + AMOUNT + r")\s*(?:#\s*\d+)?\s*$", re.I
 )
 
 

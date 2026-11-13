@@ -328,6 +328,26 @@ async def test_forged_buttons():
         await send(button(bob, data))
         check(f"a member can't {label}", held(), str(NET.answers()))
 
+    # ✏️ Edit on one card, then on another: the second tap must switch cards
+    card_a = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Card A", "PSA 9", "S$10",
+                            None, shop=1)
+    card_b = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Card B", "PSA 9", "S$20",
+                            None, shop=1)
+    await send(button(USERS[ADMIN_B], f"ledit:{card_a}"))
+    await send(button(USERS[ADMIN_B], f"ledit:{card_b}"))
+    switched = any(n == "editMessageText" and "Card B" in (p.get("text") or "")
+                   for n, p in NET.calls)
+    await send(button(USERS[ADMIN_B], f"lfld:{card_b}:price"))
+    await send(private(USERS[ADMIN_B], "S$25")[0])
+    check("tapping ✏️ Edit on a second card switches to it",
+          switched and db.get_listing(card_b)["price_or_want"] == "S$25"
+          and db.get_listing(card_a)["price_or_want"] == "S$10")
+
+    # a button from a menu that no longer exists gets an answer, not a spinner
+    await send(button(bob, "editf:title"))
+    check("an expired button says so instead of spinning",
+          any("expired" in (a or "") for a in NET.answers()))
+
     await send(button(USERS[ADMIN_B], f"close:{team_card}"))
     check("any admin can mark another admin's shop card sold (/stock)",
           db.get_listing(team_card)["status"] == "closed")

@@ -23,6 +23,7 @@ import db
 import rep
 import wants
 from helpers import (
+    AMOUNT,
     LISTINGS_CLOSED,
     OFFER_TEXT_RE,
     admin_only_notice,
@@ -35,6 +36,7 @@ from helpers import (
     member_listings_on,
     mention,
     posted_as_channel,
+    read_amount,
     require_setup,
     schedule_delete,
     start_chat_markup,
@@ -168,10 +170,11 @@ def parse_listing_fields(text: str):
 
     card = fields["card"][:80]
     price = fields.get("price", "").strip()
-    if price:
-        num = re.search(r"\d+(?:\.\d{1,2})?", price)
-        # normalise a bare number to S$ so the cart/invoice can total it
-        if num and not re.search(r"[$]|sgd", price, re.I):
+    if price and not re.search(r"[$]|sgd", price, re.I):
+        # normalise a bare number to S$ so the cart/invoice can total it —
+        # but only one that reads cleanly ("1 200" is left for the price check)
+        num = re.search(AMOUNT, price, re.I)
+        if num and read_amount(price, bare_ok=True) is not None:
             price = f"S${num.group(0)}"
     detail_bits = []
     if fields.get("grade"):
@@ -557,9 +560,17 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     # enforce the Card/Price template for claim-sales stock so nothing lists
     # without a price (that price feeds the buyer's cart & invoice)
     if kind == "claimsales" and db.get_setting("claimtemplate", "on") == "on":
-        if parsed is None or not parsed[2]:
-            need = ("a <b>Price</b> line (e.g. Price: S$110)" if parsed
-                    else "the Card / Price template")
+        if parsed is None or read_amount(parsed[2], bare_ok=True) is None:
+            if parsed and parsed[2]:
+                # a price is there but can't be read for certain — refusing it
+                # beats guessing what a buyer should be charged
+                need = (f"a price I can read — I couldn't make sense of "
+                        f"«{esc(parsed[2][:40])}». Write it like <b>S$110</b>, "
+                        f"<b>S$1200</b> or <b>S$1,200</b>")
+            elif parsed:
+                need = "a <b>Price</b> line (e.g. Price: S$110)"
+            else:
+                need = "the Card / Price template"
             warn = await msg.reply_text(
                 f"⚠️ Claim-sales posts need {need}, so I didn't list this one.\n"
                 f"Fix it and re-post — here's the format (or send /claimtemplate):\n\n"
@@ -617,7 +628,7 @@ async def _apply_post_edit(context, msg, text, kind, is_anon_admin):
 
     parsed = parse_listing_fields(text)
     if kind == "claimsales" and db.get_setting("claimtemplate", "on") == "on":
-        if parsed is None or not parsed[2]:
+        if parsed is None or read_amount(parsed[2], bare_ok=True) is None:
             return  # e.g. caption swapped for "SOLD" — keep the card's price as it was
     if parsed:
         card, details, price = parsed
@@ -1299,7 +1310,19 @@ async def listing_edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     column = L_FIELDS[field][0]
     limit = 80 if column != "details" else 150
-    db.update_listing_fields(listing["id"], **{column: update.message.text.strip()[:limit]})
+    value = update.message.text.strip()[:limit]
+    if column == "price_or_want" and is_claim_sale(listing):
+        # this price is what the buyer's invoice charges, so it must be readable
+        charged = read_amount(value, bare_ok=True)
+        if charged is None:
+            await update.message.reply_text(
+                f"⚠️ I couldn't read «{value[:40]}» as a price, so nothing was "
+                f"changed. Send it like S$110, S$1200 or S$1,200."
+            )
+            return L_VALUE
+        if not re.search(r"[$]|sgd", value, re.I):
+            value = f"S${value}"
+    db.update_listing_fields(listing["id"], **{column: value})
     listing = db.get_listing(listing["id"])
     await refresh_group_post(context, listing)
     cancelled = await after_shop_edit(context, listing, field)
@@ -1512,6 +1535,9 @@ def register(application):
             MessageHandler(filters.COMMAND, listing_edit_cancel),
         ],
         conversation_timeout=15 * 60,
+        # tapping ✏️ Edit on another card (e.g. down the /stock list) switches
+        # to that card instead of doing nothing
+        allow_reentry=True,
     )
     application.add_handler(conv)
     application.add_handler(edit_conv)

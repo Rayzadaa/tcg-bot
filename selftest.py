@@ -970,6 +970,62 @@ async def test_security():
           db.get_setting("welcome").startswith("Hi {name}"))
     db.set_setting("welcome", admin.DEFAULT_WELCOME)
 
+    # what a buyer is charged: thousands separators were once read as "$1"
+    def charged(price_line):
+        stored = trading.parse_listing_fields("Card: Slab\nPrice: " + price_line)[2]
+        lid = db.add_listing(GROUP, "Admin Team", "sell", "Slab", "PSA 10", stored,
+                             None, shop=1)
+        amount = shop.listing_price(db.get_listing(lid))
+        db.close_listing(lid)
+        return amount
+
+    check("a S$1,200 slab is charged $1,200, not $1",
+          charged("S$1,200") == 1200.0 and charged("SGD 2,500") == 2500.0
+          and charged("$12,000.50") == 12000.5 and charged("1,200") == 1200.0
+          and charged("S$1.2k") == 1200.0)
+    check("everyday prices still read the same",
+          charged("S$110") == 110.0 and charged("110") == 110.0
+          and charged("$110 firm") == 110.0 and charged("PSA 10 $95") == 95.0
+          and charged("S$110.5") == 110.5)
+    check("a price that can't be read for certain is never guessed low",
+          charged("1 200") is None and charged("S$1,2000") is None
+          and charged("S$1.234") is None and charged("$0") is None)
+
+    # ...and such a post is refused up front, with the reason
+    fresh_admin_cache()
+    c = ctx()
+    u, m = group_update(ADMIN_A, caption="Card: Big Slab\nPrice: 1 200", photo=True,
+                        name="RyanAdmin")
+    m.message_id = 9301
+    before = len(db.shop_listings(500))
+    await trading.marketplace_message(u, c)
+    check("a claim post with an unreadable price is refused with the reason",
+          m.deleted and len(db.shop_listings(500)) == before
+          and any("couldn't make sense of" in t for t, _ in m.replies))
+
+    # an admin setting a bare number through /stock gets a priced card
+    edit_card = db.add_listing(ADMIN_A, "RyanAdmin", "sell", "Edit Me", "PSA 9", "S$50",
+                               None, shop=1)
+    fresh_admin_cache()
+    ce = ctx()
+    await tap(trading.listing_edit_start, ce, ADMIN_B, f"ledit:{edit_card}")
+    await tap(trading.listing_field_callback, ce, ADMIN_B, f"lfld:{edit_card}:price")
+    ue, _ = dm_update(ADMIN_B, "1,250", "AdminB")
+    await trading.listing_edit_value(ue, ce)
+    bare_ok = shop.listing_price(db.get_listing(edit_card)) == 1250.0
+    ue2, _ = dm_update(ADMIN_B, "ask me", "AdminB")
+    state = await trading.listing_edit_value(ue2, ce)
+    check("/stock price edits must be readable, and bare numbers work",
+          bare_ok and state == trading.L_VALUE
+          and shop.listing_price(db.get_listing(edit_card)) == 1250.0)
+    db.close_listing(edit_card)
+
+    # offers understand the same formats
+    check("'Offer 1,200' and 'Offer 1.2k' are offers of $1,200",
+          offers._amount(helpers.OFFER_TEXT_RE.match("Offer 1,200").group(1)) == 1200.0
+          and offers._amount(helpers.OFFER_TEXT_RE.match("offer 1.2k").group(1)) == 1200.0
+          and helpers.OFFER_TEXT_RE.match("offer 1 200") is None)
+
     # claims are atomic — only one buyer can win the same card
     hot = db.add_listing(GROUP, "Admin Team", "sell", "Hot Slab", "PSA 10", "S$500",
                          None, shop=1)

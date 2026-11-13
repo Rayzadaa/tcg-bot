@@ -129,6 +129,12 @@ pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
 release a backed-out claim with `/reopen <id>`. Turn the restriction off with
 `/claimsonly off` (claims still work, members can also chat/post).
 
+**Prices.** The Price line is what the buyer's cart and invoice charge. `S$110`,
+`110`, `S$1,200`, `SGD 2,500` and `S$1.2k` all read correctly. A price the bot can't
+read for certain (`1 200`, `S$1,2000`, `PM me`, `$0`) is refused when the card is
+posted or edited, with the reason, rather than guessed. Offers accept the same
+formats (`Offer 1,200`).
+
 **Pay within 24 hours.** A claim-sales buyer has 24 hours from claiming to send
 their payment screenshot. Four hours before the deadline they get a reminder DM;
 at the deadline the card goes back on sale (its 🛒 Claim button returns), any unpaid

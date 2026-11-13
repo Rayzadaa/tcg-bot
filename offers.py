@@ -25,6 +25,8 @@ from telegram.ext import (
 
 import db
 from helpers import (
+    AMOUNT,
+    amount_value,
     OFFER_TEXT_RE,
     admin_only_notice,
     display_name,
@@ -52,10 +54,10 @@ OFFER_COOLDOWN_SECONDS = 120
 
 
 def _amount(text: str) -> float | None:
-    m = re.fullmatch(r"(?:s?\$|sgd\s*)?(\d+(?:\.\d{1,2})?)", (text or "").strip(), re.I)
+    m = re.fullmatch(r"(?:s?\$|sgd\s*)?(" + AMOUNT + ")", (text or "").strip(), re.I)
     if not m:
         return None
-    val = float(m.group(1))
+    val = amount_value(m.group(1))
     return val if 0 < val <= 100000 else None
 
 
