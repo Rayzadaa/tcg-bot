@@ -35,7 +35,7 @@ async def post_digest(context) -> bool:
     if giveaways:
         lines.append("\n🎁 <b>Active giveaways:</b> "
                      + ", ".join(esc(g["prize"]) for g in giveaways))
-    lines.append("\n💡 DM me: /search <card> to browse · /want <card> for alerts")
+    lines.append("\n💡 DM me: /search &lt;card&gt; to browse · /want &lt;card&gt; for alerts")
     await context.bot.send_message(
         group_id, "\n".join(lines), parse_mode=ParseMode.HTML, **topic_kwargs("digest")
     )

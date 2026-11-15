@@ -410,7 +410,7 @@ async def editevent_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         upcoming = [e for e in db.active_events() if event_dt(e) >= now]
         lines = [f"#{e['id']} {esc(e['title'])} — {when_html(e)}" for e in upcoming]
         await update.message.reply_text(
-            "Usage: /editevent <id>\n\n" +
+            "Usage: /editevent &lt;id&gt;\n\n" +
             ("<b>Active events</b>\n" + "\n".join(lines) if lines else "No upcoming events."),
             parse_mode=ParseMode.HTML,
         )

@@ -18,6 +18,7 @@ _TMP = tempfile.mkdtemp(prefix="tcgbot-selftest-")
 os.environ["DB_PATH"] = os.path.join(_TMP, "selftest.db")
 
 import config  # noqa: E402
+import tgrules  # noqa: E402
 
 config.init()
 import db  # noqa: E402
@@ -82,14 +83,20 @@ class FakeBot:
     async def send_message(self, chat_id, text, **kw):
         if chat_id in self.unreachable:
             raise RuntimeError("Forbidden: bot can't initiate conversation with a user")
+        tgrules.check("send_message", text, kw.get("parse_mode"),
+                      markup=kw.get("reply_markup"))
         self.sent.append((chat_id, text, kw.get("reply_markup")))
         return types.SimpleNamespace(chat_id=chat_id, message_id=self._next())
 
     async def send_photo(self, chat_id, photo=None, caption=None, **kw):
+        tgrules.check("send_photo", caption, kw.get("parse_mode"), caption=True,
+                      markup=kw.get("reply_markup"))
         self.photos.append((chat_id, caption))
         return types.SimpleNamespace(chat_id=chat_id, message_id=self._next())
 
     async def send_document(self, chat_id, document=None, filename=None, caption=None, **kw):
+        tgrules.check("send_document", caption, kw.get("parse_mode"), caption=True,
+                      markup=kw.get("reply_markup"))
         self.docs.append((chat_id, filename, caption, document))
         return types.SimpleNamespace(chat_id=chat_id, message_id=self._next())
 
@@ -97,9 +104,13 @@ class FakeBot:
         return []
 
     async def edit_message_text(self, text, chat_id=None, message_id=None, **kw):
+        tgrules.check("edit_message_text", text, kw.get("parse_mode"),
+                      markup=kw.get("reply_markup"))
         self.edits.append((chat_id, message_id, text))
 
     async def edit_message_caption(self, chat_id=None, message_id=None, caption=None, **kw):
+        tgrules.check("edit_message_caption", caption, kw.get("parse_mode"),
+                      caption=True, markup=kw.get("reply_markup"))
         self.edits.append((chat_id, message_id, caption))
 
     async def edit_message_reply_markup(self, *a, **k):
@@ -175,6 +186,7 @@ def dm_update(uid, text="/x", name="Member", photo=False):
         m.deleted = True
 
     async def reply_text(t, **kw):
+        tgrules.check("reply_text", t, kw.get("parse_mode"), markup=kw.get("reply_markup"))
         m.replies.append((t, kw.get("reply_markup")))
         return types.SimpleNamespace(chat_id=uid, message_id=2)
 
@@ -200,6 +212,7 @@ def group_update(uid, text="/x", thread=CLAIM_TOPIC, reply_to=None, name="Member
         m.deleted = True
 
     async def reply_text(t, **kw):
+        tgrules.check("reply_text", t, kw.get("parse_mode"), markup=kw.get("reply_markup"))
         m.replies.append((t, kw.get("reply_markup")))
         return types.SimpleNamespace(chat_id=GROUP, message_id=701)
 
@@ -215,9 +228,12 @@ async def tap(handler, c, uid, data, name="Member"):
         message=types.SimpleNamespace(chat_id=uid, message_id=900))
 
     async def answer(t=None, **kw):
+        tgrules.check("callback answer", alert=t)
         q.answers.append(t)
 
     async def emt(t=None, **kw):
+        tgrules.check("query.edit_message_text", t, kw.get("parse_mode"),
+                      markup=kw.get("reply_markup"))
         q.edited = t
 
     async def emrm(**kw):
@@ -1327,7 +1343,8 @@ async def test_retired_features():
     c7 = ctx()
     u7, _ = dm_update(ADMIN_A, "/help", "RyanAdmin")
     await botmod.start_cmd(u7, c7)
-    help_text = u7.message.replies[0][0]
+    # the admin list arrives as a second message (together they'd pass 4096 chars)
+    help_text = u7.message.replies[0][0] + "\n" + "\n".join(c7.bot.to_chat(ADMIN_A))
     check("/help drops /sell, the contest and member-listing admin tools",
           "/sell" not in help_text and "/mylink" not in help_text
           and "/postlimit" not in help_text and "/postleaderboard" not in help_text
@@ -1360,6 +1377,15 @@ async def test_retired_features():
     u11, _ = dm_update(OTHER, "/sell", "Bob")
     db.set_setting("postlimit", "off")
     state = await trading.start_sell(u11, ctx())
+    # with everything switched on the help is at its longest: both parts must fit
+    fresh_admin_cache()
+    ch = ctx()
+    uh, _ = dm_update(ADMIN_A, "/help", "RyanAdmin")
+    await botmod.start_cmd(uh, ch)
+    parts = [uh.message.replies[0][0]] + ch.bot.to_chat(ADMIN_A)
+    check("an admin's /help fits Telegram's message limit, in two parts",
+          len(parts) == 2 and "Admin commands" in parts[1] and "/sell" in parts[0]
+          and all(tgrules.visible_length(p, True) <= tgrules.MAX_TEXT for p in parts))
     check("switching them back on restores /sell and the contest",
           state == trading.CARD and helpers.invite_contest_on())
     db.set_setting("postlimit", "on")
@@ -1672,6 +1698,12 @@ async def main():
     await test_retired_features()
     await test_claim_release()
     await test_housekeeping()
+
+    section("Telegram's own rules")
+    for what, problem, start in tgrules.PROBLEMS[:15]:
+        print(f"    {what}: {problem}  «{start}»")
+    check("everything the bot sent is something Telegram accepts",
+          not tgrules.PROBLEMS, f"{len(tgrules.PROBLEMS)} problem(s), listed above")
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     failed = [name for name, ok, _ in RESULTS if not ok]

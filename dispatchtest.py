@@ -33,6 +33,7 @@ from telegram.ext import Application  # noqa: E402
 from telegram.request import BaseRequest  # noqa: E402
 
 import bot as botmod  # noqa: E402
+import tgrules  # noqa: E402
 import helpers  # noqa: E402
 
 GROUP = -1001234567890
@@ -98,6 +99,16 @@ class Recorder(BaseRequest):
             return 403, json.dumps({"ok": False, "error_code": 403, "description":
                                     "Forbidden: bot can't initiate conversation with a user"
                                     }).encode()
+        text = p.get("text") if "text" in p else p.get("caption")
+        if name == "answerCallbackQuery":
+            broken = tgrules.check(name, alert=p.get("text"))
+        else:
+            broken = tgrules.check(name, text, p.get("parse_mode"),
+                                   caption="caption" in p, markup=p.get("reply_markup"))
+        if broken:  # refuse it, exactly as Telegram would — and it was never sent
+            self.calls[-1] = (name + " (refused)", p)
+            return 400, json.dumps({"ok": False, "error_code": 400,
+                                    "description": f"Bad Request: {broken}"}).encode()
         if name == "getMe":
             r = {"id": BOT_ID, "is_bot": True, "first_name": "Ryujin",
                  "username": "RyujinBot", "can_join_groups": True,
@@ -560,6 +571,60 @@ async def test_ban_through_dispatch():
           any("no longer use" in (a or "") for a in NET.answers()))
 
 
+async def test_every_command():
+    """Sends every command the bot registers, with nothing after it, as an
+    admin and as a member, in DM and in the group. Whatever it answers must be
+    something Telegram accepts, and nothing may crash. This is what catches a
+    usage text or summary with a stray "<" that no other test happens to reach."""
+    section("Every command, as admin and member, in DM and group")
+    from telegram.ext import CommandHandler, ConversationHandler
+
+    names = set()
+
+    def collect(handler):
+        if isinstance(handler, CommandHandler):
+            names.update(handler.commands)
+        elif isinstance(handler, ConversationHandler):
+            for inner in (list(handler.entry_points) + list(handler.fallbacks)
+                          + [h for state in handler.states.values() for h in state]):
+                collect(inner)
+
+    for group in APP.handlers.values():
+        for handler in group:
+            collect(handler)
+
+    admin, member = USERS[ADMIN_A], person(31337, "Probe <b>&</b> Member")
+    errors_before, problems_before = len(ERRORS), len(tgrules.PROBLEMS)
+    answered = 0
+    for name in sorted(names):
+        for sender in (admin, member):
+            await send(private(sender, f"/{name}")[0])
+            answered += bool(NET.calls)
+            await send(private(sender, "/cancel")[0])   # leave any conversation
+            await send(group_post(sender, text=f"/{name}")[0])
+    check(f"all {len(names)} commands answer without crashing",
+          len(ERRORS) == errors_before and len(names) > 60,
+          ERRORS[-1].strip().splitlines()[-1] if len(ERRORS) > errors_before else "")
+    check("...and every reply is valid for Telegram",
+          len(tgrules.PROBLEMS) == problems_before,
+          "; ".join(f"{p[1]} «{p[2][:40]}»" for p in tgrules.PROBLEMS[problems_before:][:3]))
+
+    # the commands whose real output needs an argument
+    db.add_listing(555, "Max", "sell", "Digest <Card> & Co", "NM", "S$5", None)
+    await send(private(admin, "/digest now")[0])
+    check("the weekly digest posts (it was refused every Sunday for months)",
+          any("Weekly digest" in t for t in NET.to(GROUP)))
+    for extra in ("/guide wts", "/guide claimsales", "/guide events", "/guide giveaway",
+                  "/postguides", "/search <card> & <3", "/want <script>", "/wants", "/orders",
+                  "/stock", "/banned", "/rep", "/events", "/listings", "/history"):
+        await send(private(admin, extra)[0])
+        await send(private(member, extra)[0])
+    check("guides, lists and searches with hostile text are valid too",
+          len(ERRORS) == errors_before and len(tgrules.PROBLEMS) == problems_before,
+          (ERRORS[-1].strip().splitlines()[-1] if len(ERRORS) > errors_before else "")
+          + "; ".join(f"{p[1]} «{p[2][:40]}»" for p in tgrules.PROBLEMS[problems_before:][:3]))
+
+
 async def test_error_alert():
     """A handler that crashes in production: the owner hears about it."""
     section("Error alerts, end to end")
@@ -590,7 +655,12 @@ async def main():
     await test_channel_identities()
     await test_claim_and_offer_buttons()
     await test_ban_through_dispatch()
+    await test_every_command()
 
+    for what, problem, start in tgrules.PROBLEMS[:15]:
+        print(f"    {what}: {problem}  «{start}»")
+    check("everything the bot sent is something Telegram accepts",
+          not tgrules.PROBLEMS, f"{len(tgrules.PROBLEMS)} problem(s), listed above")
     check("no handler raised an error anywhere", not ERRORS,
           ERRORS[0].strip().splitlines()[-1] if ERRORS else "")
     await test_error_alert()

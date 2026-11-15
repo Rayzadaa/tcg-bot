@@ -178,10 +178,16 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args and context.args[0] == "cart" and update.effective_chat.type == "private":
         await shop.cart_cmd(update, context)
         return
-    text = render_help(HELP_TEXT)
-    if await is_group_admin(context, update.effective_user.id):
-        text += render_help(ADMIN_HELP)
-    await dm_or_redirect(update, context, text, parse_mode=ParseMode.HTML)
+    delivered = await dm_or_redirect(
+        update, context, render_help(HELP_TEXT), parse_mode=ParseMode.HTML
+    )
+    if delivered and await is_group_admin(context, update.effective_user.id):
+        # a message of its own: together the two passed Telegram's 4096-character
+        # limit, and the whole /help was refused for admins
+        await context.bot.send_message(
+            update.effective_user.id, render_help(ADMIN_HELP).strip(),
+            parse_mode=ParseMode.HTML,
+        )
 
 
 # which build is actually running — key for debugging "it's not working"
