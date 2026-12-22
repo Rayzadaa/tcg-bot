@@ -30,7 +30,10 @@ jobs:
       - name: Known vulnerabilities in the libraries Railway would install today
         run: |
           pip install pip-audit
-          pip-audit -r requirements.txt --desc on
+          # CVE-2026-137940 (reviewed 2026-12-22): a crash in Pillow's ImageMath,
+          # which the bot never uses. No fixed Pillow existed yet — remove this
+          # exception when upgrading past 13.0.0.
+          pip-audit -r requirements.txt --desc on --ignore-vuln CVE-2026-137940
 
       - name: Run the feature + security self test
         run: python selftest.py

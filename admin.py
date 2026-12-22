@@ -383,6 +383,27 @@ async def setpayment_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Payment instructions updated ✅")
 
 
+async def _tell_released_buyer(context, listing):
+    """/reopen took a card back from whoever had claimed it: their unpaid
+    invoice still asks for its price, so cancel that and let them know."""
+    if listing["status"] != "claimed" or not listing["claimed_by"]:
+        return
+    cancelled = False
+    for inv in db.invoices_with_listing(listing["id"], ("unpaid",)):
+        if inv["user_id"] == listing["claimed_by"]:
+            cancelled |= db.set_invoice_status(inv["id"], "cancelled", only_from=("unpaid",))
+    note = (f"🔓 An admin released your claim on <b>#{listing['id']} "
+            f"{esc(listing['card'])}</b>, so it's no longer in your cart.")
+    if cancelled:
+        note += ("\n⚠️ <b>Please don't pay your last invoice</b> — it included this card "
+                 "and has been cancelled. Send /invoice for a new one if you have other "
+                 "cards. Already paid? Send the screenshot here and an admin will sort it out.")
+    try:
+        await context.bot.send_message(listing["claimed_by"], note, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass  # never started the bot
+
+
 async def reopen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_group_admin(context, update.effective_user.id):
         await admin_only_notice(update, context, "Reopening listings")
@@ -391,7 +412,22 @@ async def reopen_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: /reopen 12  (makes a claimed/closed listing open again)")
         return
     listing_id = int(context.args[0])
+    before = db.get_listing(listing_id)
+    confirmed = len(context.args) > 1 and context.args[1].lower() == "confirm"
+    if db.invoices_with_listing(listing_id, ("submitted",)):
+        await update.message.reply_text(
+            f"⚠️ The buyer of #{listing_id} has sent payment proof that's still waiting "
+            f"for you. Approve or reject that first — if you reject it, /reopen works."
+        )
+        return
+    if db.invoices_with_listing(listing_id, ("paid",)) and not confirmed:
+        await update.message.reply_text(
+            f"⚠️ #{listing_id} has been paid for. Reopening it would let someone else "
+            f"buy it too.\n\nIf you've refunded the buyer: /reopen {listing_id} confirm"
+        )
+        return
     if db.reopen_listing(listing_id):
+        await _tell_released_buyer(context, before)
         import trading  # local import: trading imports helpers, not admin
         # redraw the post: drop the 🔒 CLAIMED stamp, bring the Claim/Offer buttons back
         await trading.refresh_group_post(context, db.get_listing(listing_id))

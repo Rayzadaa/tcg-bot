@@ -35,6 +35,7 @@ import invites
 import offers
 import rep
 import report
+import schedule
 import shop
 import trading
 import wants
@@ -136,6 +137,8 @@ ADMIN_HELP = """
 [I]/invitewinner [n] [prize] — announce the top n inviters in the group
 [I]/postleaderboard — post/refresh the pinned leaderboard in the invites topic
 [I]/resetinvites — start a new invite-contest season
+/schedulesale — prepare claim-sale cards now, I post them at the time you pick
+/scheduled · /reschedule &lt;id&gt; fri 8pm — see, post early, cancel or move them
 /stock — claim-sales stock: ✏️ edit any card's name, price or details
 /offers — offers waiting on the admin team, with Accept / Counter / Decline
 /orders — recent invoices &amp; payment status
@@ -424,6 +427,8 @@ async def post_init(application: Application):
     application.job_queue.run_repeating(shop.address_cleanup_job, interval=24 * 3600, first=600)
     application.job_queue.run_daily(digest.digest_job, time=dtime(hour=10, tzinfo=config.TZ))
     application.job_queue.run_once(trading.add_claim_buttons_job, 60)
+    application.job_queue.run_repeating(
+        schedule.due_job, interval=schedule.CHECK_EVERY_SECONDS, first=5)
     logging.info("Reminders, listing expiry, payment reminders and digest scheduled.")
 
 
@@ -444,6 +449,7 @@ def register_all(application):
     digest.register(application)
     invites.register(application)
     offers.register(application)
+    schedule.register(application)  # before shop: its photos aren't payment proof
     shop.register(application)  # after trading so /sell photo steps keep priority
     admin.register(application)
     # keep this last in group 0: it only fires when nothing above matched

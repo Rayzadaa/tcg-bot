@@ -22,7 +22,7 @@ GUIDES = {
         "Members can't chat in this topic — the only reply allowed is <b>claim</b>.\n\n"
         "<b>Admins:</b> posts must use the template (photo + Card / Price / "
         "Grade / Details) — send /claimtemplate for it. Posts without a price "
-        "aren't listed.\n\n"
+        "aren't listed. /schedulesale posts a batch at a set time.\n\n"
         "<b>How to buy</b>\n"
         "1️⃣ See a card you want? Tap <b>🛒 Claim</b> under it (or reply <b>claim</b>).\n"
         "💰 Or negotiate: tap <b>💰 Make an offer</b> (or reply <b>Offer 60</b>) — it "

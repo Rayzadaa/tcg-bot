@@ -99,6 +99,26 @@ def init_db():
                 created_at     TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS sales (           -- scheduled claim sales
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                post_at         TEXT NOT NULL,           -- UTC 'YYYY-MM-DD HH:MM:SS'
+                created_by      INTEGER NOT NULL,
+                created_by_name TEXT NOT NULL,
+                -- scheduled / held (missed its time) / posting / posted / cancelled
+                status          TEXT NOT NULL DEFAULT 'scheduled',
+                created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS sale_cards (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id    INTEGER NOT NULL,
+                card       TEXT NOT NULL,
+                details    TEXT NOT NULL,
+                price      TEXT NOT NULL,
+                photo      TEXT,
+                status     TEXT NOT NULL DEFAULT 'pending',  -- pending/sending/posted/failed
+                listing_id INTEGER
+            );
+
             CREATE TABLE IF NOT EXISTS addresses (
                 user_id INTEGER PRIMARY KEY,
                 text    TEXT NOT NULL
@@ -398,6 +418,110 @@ def user_open_listings(user_id: int):
 def close_listing(listing_id: int):
     with get_conn() as conn:
         conn.execute("UPDATE listings SET status = 'closed' WHERE id = ?", (listing_id,))
+
+
+# ---------- scheduled claim sales ----------
+
+def add_sale(post_at: str, created_by: int, created_by_name: str, cards) -> int:
+    with get_conn() as conn:
+        sale_id = conn.execute(
+            "INSERT INTO sales (post_at, created_by, created_by_name) VALUES (?, ?, ?)",
+            (post_at, created_by, created_by_name),
+        ).lastrowid
+        conn.executemany(
+            "INSERT INTO sale_cards (sale_id, card, details, price, photo) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(sale_id, c["card"], c["details"], c["price"], c["photo"]) for c in cards],
+        )
+    return sale_id
+
+
+def get_sale(sale_id: int):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone()
+
+
+def queued_sales():
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM sales WHERE status IN ('scheduled', 'held', 'posting') "
+            "ORDER BY post_at"
+        ).fetchall()
+
+
+def sales_with_status(status: str):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM sales WHERE status = ?", (status,)).fetchall()
+
+
+def due_sales():
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM sales WHERE status = 'scheduled' AND post_at <= datetime('now') "
+            "ORDER BY post_at"
+        ).fetchall()
+
+
+def set_sale_status(sale_id: int, status: str, only_from) -> bool:
+    """Atomic, so a sale can't be started twice or cancelled after it's out."""
+    marks = ", ".join("?" for _ in only_from)
+    with get_conn() as conn:
+        return conn.execute(
+            f"UPDATE sales SET status = ? WHERE id = ? AND status IN ({marks})",
+            (status, sale_id, *only_from),
+        ).rowcount > 0
+
+
+def move_sale(sale_id: int, post_at: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute(
+            "UPDATE sales SET post_at = ?, status = 'scheduled' WHERE id = ? "
+            "AND status IN ('scheduled', 'held', 'cancelled')",
+            (post_at, sale_id),
+        ).rowcount > 0
+
+
+def sale_cards(sale_id: int, statuses):
+    marks = ", ".join("?" for _ in statuses)
+    with get_conn() as conn:
+        return conn.execute(
+            f"SELECT * FROM sale_cards WHERE sale_id = ? AND status IN ({marks}) ORDER BY id",
+            (sale_id, *statuses),
+        ).fetchall()
+
+
+def take_sale_card(card_id: int) -> bool:
+    """Marks a card as going out. False if it already has been — never twice."""
+    with get_conn() as conn:
+        return conn.execute(
+            "UPDATE sale_cards SET status = 'sending' WHERE id = ? AND status = 'pending'",
+            (card_id,),
+        ).rowcount > 0
+
+
+def set_sale_card(card_id: int, status: str, listing_id: int):
+    with get_conn() as conn:
+        conn.execute("UPDATE sale_cards SET status = ?, listing_id = ? WHERE id = ?",
+                     (status, listing_id, card_id))
+
+
+def fail_unfinished_cards(sale_id: int):
+    """After a crash mid-sale: a card caught between 'sending' and 'posted' may or
+    may not be in the topic. Unless its message is on record, take it off sale
+    and report it, rather than risk posting the same card twice."""
+    for card in sale_cards(sale_id, ("sending",)):
+        listing = get_listing(card["listing_id"]) if card["listing_id"] else None
+        if listing is not None and listing["message_id"]:
+            set_sale_card(card["id"], "posted", card["listing_id"])
+            continue
+        if listing is not None:
+            remove_listing(listing["id"])
+        set_sale_card(card["id"], "failed", card["listing_id"])
+
+
+def remove_listing(listing_id: int):
+    with get_conn() as conn:
+        conn.execute("UPDATE listings SET status = 'removed' WHERE id = ?", (listing_id,))
 
 
 # ---------- claim-sales pay-or-release clock ----------

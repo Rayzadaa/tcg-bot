@@ -934,17 +934,18 @@ async def edit_group_post_claimed(context, listing_id: int):
         return
     if len(db.listings_by_group_message(listing["message_id"])) > 1:
         return  # multi-card posts re-render on close instead
-    text = "🔒 <b>CLAIMED</b> — pending payment\n" + listing_text(listing)
+    text, markup = shop_post(context, listing) if is_claim_sale(listing) else (
+        "🔒 <b>CLAIMED</b> — pending payment\n" + listing_text(listing), None)
     try:
         if listing["photo_file_id"]:
             await context.bot.edit_message_caption(
                 chat_id=group_id, message_id=listing["message_id"],
-                caption=text, parse_mode=ParseMode.HTML,
+                caption=text, parse_mode=ParseMode.HTML, reply_markup=markup,
             )
         else:
             await context.bot.edit_message_text(
                 text, chat_id=group_id, message_id=listing["message_id"],
-                parse_mode=ParseMode.HTML,
+                parse_mode=ParseMode.HTML, reply_markup=markup,
             )
     except Exception:
         pass  # post may be too old to edit
@@ -1032,6 +1033,18 @@ def is_claim_sale(listing) -> bool:
     return is_shop_listing(listing) and listing["kind"] == "sell"
 
 
+def shop_post(context, listing):
+    """Text + buttons for a claim-sale card the bot posted itself (a scheduled
+    sale), for its current state. The buttons sit on the card's own post."""
+    text = listing_text(listing)
+    if listing["status"] == "open":
+        text += "\n\nTap <b>🛒 Claim</b> or reply <b>claim</b> — first claim wins!"
+    elif listing["status"] == "claimed":
+        who = esc((listing["claimed_by_name"] or "a member")[:64])
+        text = f"🔒 <b>CLAIMED</b> by {who} — pending payment\n" + text
+    return text, member_reply(context, listing)[1]
+
+
 def member_reply(context, listing, saved_hint=None):
     """Text + buttons for the bot's reply under a topic post, for its current
     state. Claim-sale cards carry 🛒 Claim / 💰 Offer while open, so members
@@ -1087,16 +1100,19 @@ async def refresh_group_post(context, listing):
                 bundle_text(siblings), chat_id=group_id,
                 message_id=listing["message_id"], parse_mode=ParseMode.HTML,
             )
-        elif listing["photo_file_id"]:
-            await context.bot.edit_message_caption(
-                chat_id=group_id, message_id=listing["message_id"],
-                caption=listing_text(listing), parse_mode=ParseMode.HTML,
-            )
         else:
-            await context.bot.edit_message_text(
-                listing_text(listing), chat_id=group_id,
-                message_id=listing["message_id"], parse_mode=ParseMode.HTML,
-            )
+            text, markup = (shop_post(context, listing) if is_claim_sale(listing)
+                            else (listing_text(listing), None))
+            if listing["photo_file_id"]:
+                await context.bot.edit_message_caption(
+                    chat_id=group_id, message_id=listing["message_id"],
+                    caption=text, parse_mode=ParseMode.HTML, reply_markup=markup,
+                )
+            else:
+                await context.bot.edit_message_text(
+                    text, chat_id=group_id, message_id=listing["message_id"],
+                    parse_mode=ParseMode.HTML, reply_markup=markup,
+                )
     except Exception:
         pass  # post may be too old to edit; the DB is still correct
 

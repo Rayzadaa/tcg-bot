@@ -66,6 +66,7 @@ class Recorder(BaseRequest):
     def __init__(self):
         self.calls, self.mid = [], 20000
         self.unreachable = set()  # members who never pressed Start on the bot
+        self.photo_errors = []    # (status, body) answers for the next sendPhotos
 
     async def initialize(self):
         pass
@@ -99,6 +100,10 @@ class Recorder(BaseRequest):
             return 403, json.dumps({"ok": False, "error_code": 403, "description":
                                     "Forbidden: bot can't initiate conversation with a user"
                                     }).encode()
+        if name == "sendPhoto" and self.photo_errors:
+            self.calls[-1] = (name + " (refused)", p)
+            code, body = self.photo_errors.pop(0)
+            return code, json.dumps({"ok": False, "error_code": code, **body}).encode()
         text = p.get("text") if "text" in p else p.get("caption")
         if name == "answerCallbackQuery":
             broken = tgrules.check(name, alert=p.get("text"))
@@ -215,6 +220,17 @@ def private(sender, text, edit_of=None):
         m["edit_date"] = int(time.time()) + 5
     return {"update_id": _next("update"),
             ("edited_message" if edit_of else "message"): m}, mid
+
+
+def private_photo(sender, caption=None):
+    """A photo in DM — a payment screenshot, or a card being scheduled."""
+    upd, mid = private(sender, "x")
+    m = upd["message"]
+    del m["text"]
+    m["photo"] = [{"file_id": f"f{mid}", "file_unique_id": f"q{mid}", "width": 9, "height": 9}]
+    if caption:
+        m["caption"] = caption
+    return upd
 
 
 def button(sender, data, in_group_message=None):
@@ -560,6 +576,244 @@ async def test_claim_and_offer_buttons():
           and f"buy:{old_card}" in dict(_buttons(backfilled[0])).values())
 
 
+async def test_payment_order():
+    """Things done out of order around a payment must not lose money or a card."""
+    section("Payments: cancel, re-tap and /reopen at the wrong moment")
+    admin = USERS[ADMIN_A]
+
+    async def invoiced(uid, name, card):
+        who = person(uid, name)
+        listing, _ = await post_card(f"Card: {card}\nPrice: S$300")
+        await send(button(who, f"buy:{listing['id']}",
+                          in_group_message=db.get_listing(listing["id"])["message_id"]))
+        await send(button(who, "delv:0"))
+        return who, listing["id"], db.open_invoice(uid)["id"]
+
+    who, lid, inv = await invoiced(7001, "Pay One", "Order A")
+    await send(private_photo(who))
+    await send(private(who, "/cancelpay")[0])
+    kept = db.get_invoice(inv)["status"] == "submitted"
+    await send(button(who, "delv:0"))
+    with db.get_conn() as conn:
+        live = conn.execute("SELECT COUNT(*) AS n FROM invoices WHERE user_id = 7001 "
+                            "AND status != 'cancelled'").fetchone()["n"]
+    check("an old delivery button can't make a second invoice while proof is checked",
+          live == 1)
+    await send(private(admin, f"/reopen {lid}")[0])
+    check("/reopen waits while payment proof is unanswered",
+          db.get_listing(lid)["status"] == "claimed")
+    await send(button(admin, f"payok:{inv}:yes"))
+    check("/cancelpay after sending proof can't strand the payment",
+          kept and db.get_invoice(inv)["status"] == "paid")
+    await send(private(admin, f"/reopen {lid}")[0])
+    held = db.get_listing(lid)["status"] == "closed"
+    await send(private(admin, f"/reopen {lid} confirm")[0])
+    check("a paid card only goes back on sale with /reopen N confirm",
+          held and db.get_listing(lid)["status"] == "open")
+    db.close_listing(lid)
+
+    who, lid, inv = await invoiced(7002, "Pay Two", "Order B")
+    await send(private(admin, f"/reopen {lid}")[0])
+    check("/reopen on an unpaid claim cancels its invoice and tells the buyer",
+          db.get_invoice(inv)["status"] == "cancelled"
+          and any("don't pay your last invoice" in t for t in NET.to(7002)))
+    db.close_listing(lid)
+
+
+async def test_scheduled_sales():
+    section("Scheduled claim sales")
+    from datetime import datetime, timedelta
+
+    import schedule
+    admin, bob = USERS[ADMIN_A], USERS[888]
+    schedule.POST_GAP_SECONDS = 0
+
+    async def settle():
+        for _ in range(400):
+            if not schedule._posting:
+                return
+            await asyncio.sleep(0.01)
+
+    async def tick():
+        """The 15-second check, as the job queue would run it."""
+        NET.calls.clear()
+        await schedule.due_job(type("Ctx", (), {"bot": APP.bot, "application": APP})())
+        await settle()
+
+    def rewind(sale_id, **ago):
+        when = datetime.now(config.TZ) - timedelta(**ago)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE sales SET post_at = ? WHERE id = ?",
+                         (schedule.to_utc(when), sale_id))
+
+    async def prepare(*names, when="tomorrow 8pm"):
+        await send(private(admin, "/schedulesale")[0])
+        for name in names:
+            await send(private_photo(admin, f"Card: {name}\nPrice: S$1,250\nGrade: PSA 10"))
+        await send(private(admin, "/done")[0])
+        await send(private(admin, when)[0])
+        await send(button(admin, "sale:go"))
+        return db.queued_sales()[-1]["id"]
+
+    # building one
+    await send(private(bob, "/schedulesale")[0])
+    check("members can't schedule a sale", any("dmin" in t for t in NET.to(888)))
+    await send(group_post(admin, text="/schedulesale")[0])
+    check("in the group it points to DM, so the cards stay secret",
+          any("send /schedulesale there" in t for t in NET.to(GROUP)))
+
+    await send(private(admin, "/schedulesale")[0])
+    await send(private_photo(admin))
+    no_caption = any("no caption" in t for t in NET.to(ADMIN_A))
+    await send(private_photo(admin, "Card: No Price"))
+    no_price = any("no Price line" in t for t in NET.to(ADMIN_A))
+    await send(private_photo(admin, "Card: Odd <Price>\nPrice: 1 200"))
+    check("a card with no caption, no price or an unclear price isn't added",
+          no_caption and no_price and any("couldn't read the price" in t for t in NET.to(ADMIN_A)))
+    await send(private_photo(admin, "Card: Mew <Gold> & Co\nPrice: S$1,250\nGrade: PSA 10"))
+    check("a photo sent while scheduling is a card, not payment proof",
+          any("Card 1" in t and "S$1,250.00" in t for t in NET.to(ADMIN_A))
+          and not any(n == "forwardMessage" for n, _ in NET.calls))
+    await send(private(admin, "/stock")[0])
+    await send(private_photo(admin, "Card: Second\nPrice: 80"))
+    await send(private_photo(admin, "Card: Mistake\nPrice: 5"))
+    await send(private(admin, "/undo")[0])
+    await send(private(admin, "/done")[0])
+    check("another command mid-way keeps the cards; /undo drops the last",
+          any("2 card(s)" in t for t in NET.to(ADMIN_A)))
+    await send(private(admin, "soonish")[0])
+    unclear = any("couldn't read that time" in t for t in NET.to(ADMIN_A))
+    await send(private(admin, "1/1/2020 8pm")[0])
+    past = any("already passed" in t for t in NET.to(ADMIN_A))
+    await send(private(admin, "tomorrow 8pm")[0])
+    check("an unreadable or past time is asked again, then shown for confirmation",
+          unclear and past and any("S$1,250.00" in t and "S$80.00" in t and "08:00 PM" in t
+                                   for t in NET.to(ADMIN_A)))
+    check("nothing is on sale or queued before it's confirmed",
+          not db.queued_sales() and not db.search_listings("Mew <Gold>"))
+    await send(button(admin, "sale:go"))
+    sale = db.queued_sales()[0]["id"]
+    check("confirming queues it, and tells nobody else",
+          len(db.sale_cards(sale, ("pending",))) == 2 and not NET.to(GROUP)
+          and not db.search_listings("Mew <Gold>"))
+    await tick()
+    check("nothing goes up before its time", not NET.sent("sendPhoto"))
+
+    # posting on time
+    rewind(sale, seconds=5)
+    await tick()
+    photos = NET.sent("sendPhoto")
+    first = db.search_listings("Mew <Gold>")[0]
+    check("at its time every card goes to the Claim Sales topic, in order",
+          len(photos) == 2 and "Mew" in photos[0]["caption"] and "Second" in photos[1]["caption"]
+          and all(int(p["message_thread_id"]) == CLAIM_TOPIC for p in photos))
+    check("...with 🛒 Claim and 💰 Offer on the card's own post",
+          {f"buy:{first['id']}"} <= {d for _, d in _buttons(photos[0])}
+          and any("start=offer_" in d for _, d in _buttons(photos[0])))
+    check("...as shop stock, and the admin is told it's up",
+          first["shop"] == 1 and any("is up" in t for t in NET.to(ADMIN_A)))
+    await tick()
+    check("...and never a second time", not NET.sent("sendPhoto"))
+
+    # a scheduled card behaves like any other claim-sale card
+    post = first["message_id"]
+    await send(button(bob, f"buy:{first['id']}", in_group_message=post))
+    edit = [p for p in NET.sent("editMessageCaption") if int(p["message_id"]) == post]
+    import shop
+    claimed = db.get_listing(first["id"])
+    check("it can be claimed, at the right price, and its post shows it",
+          claimed["claimed_by"] == 888 and shop.listing_price(claimed) == 1250.0
+          and edit and "CLAIMED" in edit[-1]["caption"]
+          and f"buy:{first['id']}" not in dict(_buttons(edit[-1])).values())
+    await send(private(admin, f"/reopen {first['id']}")[0])
+    edit = [p for p in NET.sent("editMessageCaption") if int(p["message_id"]) == post]
+    check("/reopen puts its buttons back",
+          edit and f"buy:{first['id']}" in dict(_buttons(edit[-1])).values())
+    second = db.search_listings("Second")[0]
+    await send(group_post(bob, text="claim", topic=CLAIM_TOPIC, reply_to=second["message_id"])[0])
+    check("replying 'claim' to it works too",
+          db.get_listing(second["id"])["claimed_by"] == 888)
+
+    # managing the queue
+    sale = await prepare("Queue A", "Queue B")
+    await send(private(bob, "/scheduled")[0])
+    hidden = not any("Queue A" in t for t in NET.to(888))
+    await send(button(bob, f"drop:{sale}:now"))
+    await send(button(bob, f"drop:{sale}:del"))
+    check("members can't see, post or cancel a queued sale",
+          hidden and db.get_sale(sale)["status"] == "scheduled")
+    await send(group_post(admin, text="/scheduled")[0])
+    check("/scheduled lists the cards by DM only",
+          any("Queue A" in t for t in NET.to(ADMIN_A))
+          and not any("Queue A" in t for t in NET.to(GROUP)))
+    await send(button(USERS[ADMIN_B], f"drop:{sale}:del"))
+    rewind(sale, seconds=5)
+    await tick()
+    check("a cancelled sale never goes up", not NET.sent("sendPhoto"))
+    await send(private(admin, f"/reschedule {sale} tomorrow 9pm")[0])
+    revived = db.get_sale(sale)["status"] == "scheduled"
+    await send(button(admin, f"drop:{sale}:now"))
+    await settle()
+    check("/reschedule revives it, and Post now sends it straight away",
+          revived and len(NET.sent("sendPhoto")) == 2 and db.get_sale(sale)["status"] == "posted")
+    await send(private(admin, f"/reschedule {sale} tomorrow 9pm")[0])
+    await send(button(admin, f"drop:{sale}:now"))
+    await settle()
+    check("a sale that's gone out can't be posted again", not NET.sent("sendPhoto"))
+
+    # when things go wrong
+    sale = await prepare("Late Card")
+    rewind(sale, hours=5)
+    await tick()
+    check("if the bot was offline for hours it asks instead of posting late",
+          not NET.sent("sendPhoto") and db.get_sale(sale)["status"] == "held"
+          and any("offline" in t for t in NET.to(ADMIN_A)))
+    db.set_sale_status(sale, "cancelled", ("held",))
+
+    sale = await prepare("Went Out", "Unsure", "Not Yet")
+    out, unsure, _ = db.sale_cards(sale, ("pending",))
+    db.set_sale_status(sale, "posting", ("scheduled",))   # crashed part-way
+    done_id = db.add_listing(GROUP, "Admin Team", "sell", "Went Out", "x", "S$1", "f", shop=1)
+    db.set_listing_message(done_id, 9501)
+    lost_id = db.add_listing(GROUP, "Admin Team", "sell", "Unsure", "x", "S$1", "f", shop=1)
+    db.set_sale_card(out["id"], "sending", done_id)
+    db.set_sale_card(unsure["id"], "sending", lost_id)
+    await tick()
+    captions = " ".join(p["caption"] for p in NET.sent("sendPhoto"))
+    check("a restart mid-sale posts only what hadn't gone out, no duplicates",
+          "Not Yet" in captions and "Went Out" not in captions and "Unsure" not in captions)
+    check("...and an uncertain card is taken off sale and reported",
+          db.get_listing(lost_id)["status"] == "removed"
+          and any("Unsure" in t and "1 not" in t for t in NET.to(ADMIN_A)))
+
+    sale = await prepare("Flood Card")
+    rewind(sale, seconds=5)
+    NET.photo_errors = [(429, {"description": "Too Many Requests: retry after 1",
+                               "parameters": {"retry_after": 1}})]
+    await tick()
+    check("when Telegram says slow down, the card is retried",
+          len(NET.sent("sendPhoto")) == 1 and db.search_listings("Flood Card"))
+
+    sale = await prepare("Gone Topic")
+    rewind(sale, seconds=5)
+    NET.photo_errors = [(400, {"description": "Bad Request: message thread not found"})]
+    await tick()
+    check("a card Telegram refuses isn't left on sale, and the admin is told",
+          not db.search_listings("Gone Topic")
+          and any("Gone Topic" in t and "not" in t for t in NET.to(ADMIN_A)))
+
+    sale = await prepare("Only Once")
+    only = db.sale_cards(sale, ("pending",))[0]["id"]
+    check("a card can only be taken for posting once",
+          db.take_sale_card(only) and not db.take_sale_card(only))
+    db.set_sale_status(sale, "cancelled", ("scheduled",))
+
+    now = datetime.now(config.TZ)
+    bare = schedule.parse_time("8pm")
+    check("a bare '8pm' means the next 8pm",
+          bare.hour == 20 and timedelta(0) < bare - now <= timedelta(days=1))
+
+
 async def test_ban_through_dispatch():
     section("Bans, end to end")
     troll = person(4242, "Troll")
@@ -654,6 +908,8 @@ async def main():
     await test_forged_buttons()
     await test_channel_identities()
     await test_claim_and_offer_buttons()
+    await test_payment_order()
+    await test_scheduled_sales()
     await test_ban_through_dispatch()
     await test_every_command()
 

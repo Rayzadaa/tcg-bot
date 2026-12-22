@@ -92,7 +92,9 @@ Both come back with `on` (`/memberlistings on` then `/settopic` the new topics;
 | `/claimsonly on\|off` | admins | anywhere | sell topic: admins post, members only reply "claim" (default on) |
 | `/adminonly` | admins | inside a topic | lock/unlock that topic so only admins can post; members' messages are removed with a note pointing them to General |
 | `/postlimit on\|off` | admins | anywhere | one WTS/WTB/trade post per member per day, admins exempt (default on) |
-| `/reopen <id>` | admins | anywhere | release a claim / reopen a listing |
+| `/schedulesale` | admins | DM | prepare claim-sale cards now and have the bot post them at a set time (see below) |
+| `/scheduled`, `/reschedule <id> <time>` | admins | anywhere (answered in DM) | queued sales with ▶️ Post now / ❌ Cancel; move one, or revive a cancelled one |
+| `/reopen <id>` | admins | anywhere | release a claim / reopen a listing. Cancels the buyer's unpaid invoice and tells them; refused while payment proof is waiting; a paid card needs `/reopen <id> confirm` |
 | `/claimhours <hours>\|off` | admins | anywhere | how long claim-sales buyers have to send payment proof before the card goes back on sale (default 24) |
 | `/giveaway <prize>` | admins | anywhere | start a giveaway with a Join button |
 | `/draw <id>` | admins | anywhere | pick and announce a random giveaway winner |
@@ -130,6 +132,16 @@ bot DMs the claimer the payment instructions set via `/setpayment`. The claimer
 pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
 release a backed-out claim with `/reopen <id>`. Turn the restriction off with
 `/claimsonly off` (claims still work, members can also chat/post).
+
+**Scheduled sales.** `/schedulesale` in DM: send each card as a photo with the usual
+template caption (up to 30; `/undo` drops the last), `/done`, then a time such as
+`8pm`, `tomorrow 7:30pm`, `fri 8pm` or `25/12 8pm`. The bot shows the cards with the
+exact prices buyers will be charged before you confirm. At that time it posts them to
+the Claim Sales topic, about 3 seconds apart (Telegram's limit), each with 🛒 Claim and
+💰 Offer on its own post, then DMs you. Nothing is visible or searchable before then.
+Sales survive restarts: one interrupted half way continues with the cards that hadn't
+gone out and never repeats a card, and if the bot was offline for over 2 hours past the
+time it asks you instead of posting late.
 
 **Prices.** The Price line is what the buyer's cart and invoice charge. `S$110`,
 `110`, `S$1,200`, `SGD 2,500` and `S$1.2k` all read correctly. A price the bot can't

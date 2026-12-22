@@ -412,9 +412,17 @@ async def delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             show_alert=True,
         )
         return
+    existing = db.open_invoice(user.id)
+    if existing and existing["status"] == "submitted":
+        # an old delivery menu tapped again: a second invoice for the same
+        # cards would ask them to pay twice
+        await query.answer(
+            f"Your payment for {invoice_no(existing['id'])} is already being checked — "
+            f"nothing more to pay.", show_alert=True,
+        )
+        return
     await query.answer(f"{name} selected")
 
-    existing = db.open_invoice(user.id)
     if existing:  # replace any previous unpaid invoice with a fresh one
         db.set_invoice_status(existing["id"], "cancelled", only_from=("unpaid",))
 
@@ -487,7 +495,15 @@ async def cancelpay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if invoice is None:
         await update.message.reply_text("You have no open invoice.")
         return
-    db.set_invoice_status(invoice["id"], "cancelled")
+    # only an unpaid one: cancelling after the screenshot was sent would leave
+    # the admins unable to approve money that has already arrived
+    if not db.set_invoice_status(invoice["id"], "cancelled", only_from=("unpaid",)):
+        await update.message.reply_text(
+            f"🧾 Your payment for {invoice_no(invoice['id'])} is already with the admins, "
+            f"so it can't be cancelled here. If you didn't mean to buy, message an "
+            f"admin — they can reject it."
+        )
+        return
     await update.message.reply_text(
         f"🧾 Invoice {invoice_no(invoice['id'])} cancelled — your claims stay in "
         f"/cart, send /invoice whenever you're ready."
@@ -626,7 +642,7 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await query.answer("Approved!")
     # mark every listing on the invoice sold + record deals (builds rep)
-    count = 0
+    count, missing = 0, []
     for lid in invoice["listing_ids"].split(","):
         if not lid.strip().isdigit():
             continue
@@ -638,20 +654,28 @@ async def pay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             or listing["status"] != "claimed"
             or listing["claimed_by"] != invoice["user_id"]
         ):
+            missing.append(f"#{int(lid)}")
             continue
         db.close_listing(listing["id"])
         rep.record_claimed_deal(listing)
         await trading._edit_group_post_done(context, listing)
         count += 1
     try:
-        await query.edit_message_text(f"✅ {ref} approved — {count} item(s) marked sold.")
+        await query.edit_message_text(
+            f"✅ {ref} approved — {count} item(s) marked sold."
+            + (f"\n⚠️ Not held by this buyer any more: {', '.join(missing)}. They paid "
+               f"for it, so refund that part or sort out a replacement."
+               if missing else "")
+        )
     except Exception:
         pass
     try:
         await context.bot.send_message(
             invoice["user_id"],
             f"🎉 <b>Payment Approved!</b>\n\nInvoice {ref} is paid — {count} item(s) "
-            f"are yours. You can claim more anytime!\n📖 /history shows your past invoices.",
+            f"are yours. You can claim more anytime!\n📖 /history shows your past invoices."
+            + (f"\n\n⚠️ {', '.join(missing)} is no longer reserved for you — an admin "
+               f"will be in touch about a refund for that part." if missing else ""),
             parse_mode=ParseMode.HTML,
         )
     except Exception:

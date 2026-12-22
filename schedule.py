@@ -1,0 +1,527 @@
+"""Scheduled claim sales: an admin prepares the cards in DM, picks a time, and
+the bot posts them to the Claim Sales topic when it comes round.
+
+/schedulesale  — send the cards (photo + the usual template), /done, a time
+/scheduled     — what's queued, with Post now / Cancel
+/reschedule 3 fri 8pm — move one (or revive a cancelled one)
+
+Everything lives in the database, so a restart or deploy loses nothing: a sale
+that's due is picked up within seconds, and one interrupted half way carries on
+with the cards that hadn't gone out. A card is never posted twice.
+"""
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import RetryAfter
+from telegram.ext import (
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+
+import config
+import db
+import events
+import trading
+import wants
+from helpers import (
+    admin_only_notice,
+    display_name,
+    dm_or_redirect,
+    esc,
+    group_cleanup_note,
+    is_group_admin,
+    local_time_label,
+    mention,
+    read_amount,
+    topic_kwargs,
+)
+
+CARDS, WHEN, CONFIRM = range(30, 33)
+
+MAX_CARDS = 30
+MAX_DAYS_AHEAD = 90
+CHECK_EVERY_SECONDS = 15
+POST_GAP_SECONDS = 3.2       # Telegram allows ~20 messages a minute per group
+LATE_LIMIT = timedelta(hours=2)   # later than this (bot was down): ask, don't post
+
+_posting = set()             # sales this process is posting right now
+_post_lock = asyncio.Lock()  # one at a time: they share the group's rate limit
+
+
+# ---------- small helpers ----------
+
+def parse_time(text: str):
+    """'fri 8pm', '25/12 8pm', 'today 9pm' as for events — or just '8pm', the
+    next time it's 8pm."""
+    when = events.parse_when(text)
+    if when is not None:
+        return when
+    bare = events._parse_time(events._clean(text))
+    if bare is None:
+        return None
+    now = datetime.now(config.TZ)
+    when = now.replace(hour=bare.hour, minute=bare.minute, second=0, microsecond=0)
+    return when if when > now else when + timedelta(days=1)
+
+
+def time_problem(when) -> str | None:
+    if when is None:
+        return ("I couldn't read that time 😅 Try: 8pm · tomorrow 7:30pm · fri 8pm · "
+                "25/12 8pm")
+    now = datetime.now(config.TZ)
+    if when <= now:
+        return "That time has already passed — try another."
+    if when > now + timedelta(days=MAX_DAYS_AHEAD):
+        return (f"That's {when:%d %b %Y} — more than {MAX_DAYS_AHEAD} days away. Check the "
+                f"date and try again.")
+    return None
+
+
+def to_utc(when) -> str:
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def money(price_text: str) -> str:
+    return f"S${read_amount(price_text, bare_ok=True):,.2f}"
+
+
+def card_lines(cards) -> str:
+    return "\n".join(f"{i}. {esc(c['card'])} — <b>{money(c['price'])}</b>"
+                     for i, c in enumerate(cards, 1))
+
+
+def _minutes(n_cards: int) -> str:
+    seconds = n_cards * POST_GAP_SECONDS
+    return "a few seconds" if seconds < 20 else (
+        "under a minute" if seconds < 60 else f"about {seconds / 60:.0f} min")
+
+
+# ---------- /schedulesale: collecting the cards ----------
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user = update.effective_user
+    if not await is_group_admin(context, user.id):
+        await admin_only_notice(update, context, "Scheduling a claim sale")
+        return ConversationHandler.END
+    if update.effective_chat.type != "private":
+        # the cards stay secret until the sale, so they're never collected in the group
+        await group_cleanup_note(
+            update, context,
+            f"👋 {mention(user.id, display_name(user))} — tap @{context.bot.username} "
+            f"and send /schedulesale there.",
+        )
+        return ConversationHandler.END
+    if not topic_kwargs("claimsales"):
+        await update.message.reply_text(
+            "I don't know which topic is Claim Sales yet. Send /settopic claimsales "
+            "inside that topic, then /schedulesale here."
+        )
+        return ConversationHandler.END
+    context.user_data["sale_cards"] = []
+    await update.message.reply_text(
+        "🗓 <b>Schedule a claim sale</b>\n\n"
+        "Send me the cards one by one: a photo, with this as its caption:\n\n"
+        f"<pre>{esc(trading.CLAIM_TEMPLATE)}</pre>\n"
+        f"Up to {MAX_CARDS} cards. Nobody sees them until the sale.\n\n"
+        "/undo removes the last card · /done when that's all of them · /cancel to stop",
+        parse_mode=ParseMode.HTML,
+    )
+    return CARDS
+
+
+async def got_card(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    msg = update.message
+    cards = context.user_data.setdefault("sale_cards", [])
+    text = (msg.caption or msg.text or "").strip()
+
+    if msg.document or (not msg.photo and not msg.text):
+        await msg.reply_text("Please send the card as a normal photo, not as a file.")
+        return CARDS
+    if not text:
+        await msg.reply_text(
+            "That photo has no caption, so I don't know the card or its price — it isn't "
+            "added. Send it again with the caption filled in."
+        )
+        return CARDS
+    if trading.looks_like_address(text):
+        await msg.reply_text("🔒 That looks like someone's address, so I didn't add it.")
+        return CARDS
+    parsed = trading.parse_listing_fields(text)
+    if parsed is None or read_amount(parsed[2], bare_ok=True) is None:
+        problem = (f"I couldn't read the price «{esc(parsed[2][:40])}»." if parsed and parsed[2]
+                   else "There's no Price line." if parsed else "There's no Card line.")
+        await msg.reply_text(
+            f"⚠️ Not added: {problem} Send it again like this:\n\n"
+            f"<pre>Card: Pikachu V\nPrice: S$110\nGrade: PSA 10\nDetails: 25th Anniv</pre>",
+            parse_mode=ParseMode.HTML,
+        )
+        return CARDS
+    if len(cards) >= MAX_CARDS:
+        await msg.reply_text(
+            f"That's the limit of {MAX_CARDS} cards for one sale. Send /done, then start "
+            f"another with /schedulesale for the rest."
+        )
+        return CARDS
+
+    card, details, price = parsed
+    cards.append({"card": card, "details": details, "price": price[:60],
+                  "photo": msg.photo[-1].file_id if msg.photo else None,
+                  "order": msg.message_id})
+    note = "" if msg.photo else " (no photo)"
+    await msg.reply_text(
+        f"✅ Card {len(cards)}: <b>{esc(card)}</b> — {money(price)}{note}\n"
+        f"Send the next one, or /done.",
+        parse_mode=ParseMode.HTML,
+    )
+    return CARDS
+
+
+async def undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    cards = context.user_data.get("sale_cards") or []
+    if not cards:
+        await update.message.reply_text("There's nothing to remove yet.")
+        return CARDS
+    gone = cards.pop()
+    await update.message.reply_text(f"↩️ Removed {gone['card']}. {len(cards)} card(s) left.")
+    return CARDS
+
+
+async def done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    cards = context.user_data.get("sale_cards") or []
+    if not cards:
+        await update.message.reply_text("Send at least one card first, or /cancel.")
+        return CARDS
+    # an album arrives all at once and can be handled out of order
+    cards.sort(key=lambda c: c["order"])
+    await update.message.reply_text(
+        f"👍 {len(cards)} card(s). <b>When should they go up?</b>\n"
+        f"Try: 8pm · tomorrow 7:30pm · fri 8pm · 25/12 8pm",
+        parse_mode=ParseMode.HTML,
+    )
+    return WHEN
+
+
+# ---------- the time, and confirming ----------
+
+async def got_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    when = parse_time(update.message.text)
+    problem = time_problem(when)
+    if problem:
+        await update.message.reply_text(problem)
+        return WHEN
+    cards = context.user_data.get("sale_cards") or []
+    if not cards:
+        return await _lost_draft(update)
+    context.user_data["sale_when"] = to_utc(when)
+    await update.message.reply_text(
+        f"🗓 <b>{local_time_label(to_utc(when))}</b> ({when:%A})\n\n{card_lines(cards)}\n\n"
+        f"These are the prices buyers will be charged. Posting all of them takes "
+        f"{_minutes(len(cards))}.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Schedule it", callback_data="sale:go")],
+            [InlineKeyboardButton("🕒 Change time", callback_data="sale:time"),
+             InlineKeyboardButton("❌ Discard", callback_data="sale:drop")],
+        ]),
+    )
+    return CONFIRM
+
+
+async def _lost_draft(update) -> int:
+    await update.effective_message.reply_text(
+        "I no longer have those cards — please start again with /schedulesale."
+    )
+    return ConversationHandler.END
+
+
+async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    action = query.data.split(":")[1]
+    if action == "time":
+        await query.answer()
+        await query.edit_message_text("🕒 Send the new time, e.g. fri 8pm")
+        return WHEN
+    cards = context.user_data.pop("sale_cards", None)
+    when = context.user_data.pop("sale_when", None)
+    if action == "drop" or not cards or not when:
+        await query.answer("Discarded" if action == "drop" else None)
+        await query.edit_message_text("🗑 Discarded — nothing was scheduled.")
+        return ConversationHandler.END
+    if not await is_group_admin(context, query.from_user.id):
+        await query.answer("Admins only.", show_alert=True)
+        return ConversationHandler.END
+    if when <= to_utc(datetime.now(config.TZ)):  # they left the menu open too long
+        context.user_data.update(sale_cards=cards, sale_when=None)
+        await query.answer("That time has passed")
+        await query.edit_message_text("⏰ That time has just passed. Send a new one, e.g. 9pm")
+        return WHEN
+    sale_id = db.add_sale(when, query.from_user.id, display_name(query.from_user), cards)
+    await query.answer("Scheduled ✅")
+    await query.edit_message_text(
+        f"✅ <b>Sale #{sale_id} scheduled</b> — {len(cards)} card(s) on "
+        f"<b>{local_time_label(when)}</b>.\n\n"
+        f"I'll DM you when they're up. /scheduled shows, cancels or posts it early · "
+        f"/reschedule {sale_id} fri 9pm moves it.",
+        parse_mode=ParseMode.HTML,
+    )
+    return ConversationHandler.END
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("sale_cards", None)
+    context.user_data.pop("sale_when", None)
+    await update.message.reply_text("Stopped — nothing was scheduled.")
+    return ConversationHandler.END
+
+
+async def other_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Another command mid-draft doesn't throw away the cards already sent."""
+    n = len(context.user_data.get("sale_cards") or [])
+    await update.message.reply_text(
+        f"You're in the middle of scheduling a sale ({n} card(s) so far). Send /done to "
+        f"carry on or /cancel to stop, then use that command."
+    )
+
+
+async def timed_out(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.pop("sale_cards", None):
+        await context.bot.send_message(
+            update.effective_user.id,
+            "⌛ The sale you were preparing timed out after an hour, so it wasn't "
+            "scheduled. Start again with /schedulesale.",
+        )
+
+
+# ---------- /scheduled, /reschedule ----------
+
+STATE_LABEL = {"scheduled": "🗓", "held": "⏸ Missed its time —", "posting": "📤 Posting now —"}
+
+
+async def scheduled_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "The scheduled sales")
+        return
+    sales = db.queued_sales()
+    if not sales:
+        await dm_or_redirect(update, context,
+                             "🗓 Nothing scheduled. /schedulesale to set one up.")
+        return
+    # always by DM: the cards are a secret until the sale
+    if not await dm_or_redirect(
+        update, context, f"🗓 <b>{len(sales)} sale(s) queued</b>", parse_mode=ParseMode.HTML
+    ):
+        return
+    for sale in sales:
+        cards = db.sale_cards(sale["id"], ("pending",))
+        await context.bot.send_message(
+            update.effective_user.id,
+            f"{STATE_LABEL[sale['status']]} <b>Sale #{sale['id']}</b> · "
+            f"{local_time_label(sale['post_at'])}\n"
+            f"by {esc(sale['created_by_name'])}\n\n{card_lines(cards)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("▶️ Post now", callback_data=f"drop:{sale['id']}:now"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"drop:{sale['id']}:del"),
+            ]]),
+        )
+
+
+async def sale_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, sale_id, action = query.data.split(":")
+    sale_id = int(sale_id)
+    if not await is_group_admin(context, query.from_user.id):
+        await query.answer("Admins only.", show_alert=True)
+        return
+    if action == "del":
+        if not db.set_sale_status(sale_id, "cancelled", ("scheduled", "held", "posting")):
+            await query.answer("That sale has already gone out or been cancelled.",
+                               show_alert=True)
+            return
+        await query.answer("Cancelled")
+        await query.edit_message_text(
+            f"❌ Sale #{sale_id} cancelled — cards already in the topic stay up.\n"
+            f"Changed your mind? /reschedule {sale_id} fri 8pm"
+        )
+        return
+    if not db.set_sale_status(sale_id, "posting", ("scheduled", "held")):
+        await query.answer("That sale has already gone out or been cancelled.",
+                           show_alert=True)
+        return
+    await query.answer("Posting…")
+    await query.edit_message_text(f"📤 Sale #{sale_id} is going up now.")
+    launch(context, sale_id)
+
+
+async def reschedule_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Rescheduling a sale")
+        return
+    args = context.args or []
+    if len(args) < 2 or not args[0].lstrip("#").isdigit():
+        await dm_or_redirect(update, context,
+                             "Usage: /reschedule 3 fri 8pm (see /scheduled for numbers)")
+        return
+    sale_id = int(args[0].lstrip("#"))
+    when = parse_time(" ".join(args[1:]))
+    problem = time_problem(when)
+    if problem:
+        await dm_or_redirect(update, context, problem)
+        return
+    if not db.sale_cards(sale_id, ("pending",)) or not db.move_sale(sale_id, to_utc(when)):
+        await dm_or_redirect(update, context,
+                             f"There's no sale #{sale_id} left to move (see /scheduled).")
+        return
+    await dm_or_redirect(update, context,
+                         f"🗓 Sale #{sale_id} now goes up on {local_time_label(to_utc(when))}.")
+
+
+# ---------- posting ----------
+
+def launch(context, sale_id: int):
+    """Posts in the background: a big sale takes a minute or more, and the check
+    for other due sales mustn't wait for it."""
+    if sale_id in _posting:
+        return
+    _posting.add(sale_id)
+    context.application.create_task(post_sale(context, sale_id))
+
+
+async def due_job(context: ContextTypes.DEFAULT_TYPE):
+    now = datetime.now(timezone.utc)
+    for sale in db.due_sales():
+        due = datetime.strptime(sale["post_at"], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc)
+        if now - due > LATE_LIMIT:
+            # the bot was down at sale time; surprising everyone hours later
+            # (maybe at 3am) is worse than asking
+            if db.set_sale_status(sale["id"], "held", ("scheduled",)):
+                await _tell(context, sale,
+                            f"⏸ I was offline when sale #{sale['id']} was due "
+                            f"({local_time_label(sale['post_at'])}), so I haven't posted it. "
+                            f"/scheduled → Post now, or /reschedule {sale['id']} 8pm")
+        elif db.set_sale_status(sale["id"], "posting", ("scheduled",)):
+            launch(context, sale["id"])
+    # a restart half way through: carry on with what hadn't gone out
+    for sale in db.sales_with_status("posting"):
+        if sale["id"] not in _posting:
+            db.fail_unfinished_cards(sale["id"])
+            launch(context, sale["id"])
+
+
+async def post_sale(context, sale_id: int):
+    _posting.add(sale_id)
+    try:
+        async with _post_lock:
+            for card in db.sale_cards(sale_id, ("pending",)):
+                if db.get_sale(sale_id)["status"] != "posting":
+                    break  # cancelled half way
+                if db.take_sale_card(card["id"]):
+                    await _post_card(context, card)
+                    await asyncio.sleep(POST_GAP_SECONDS)
+        finished = db.set_sale_status(sale_id, "posted", ("posting",))
+    finally:
+        _posting.discard(sale_id)
+    if finished:
+        await _report(context, sale_id)
+
+
+async def _post_card(context, card):
+    group_id = db.get_group_id()
+    listing_id = db.add_listing(
+        # the shop's own stock, like a card an anonymous admin posts by hand
+        group_id, "Admin Team", "sell", card["card"], card["details"], card["price"],
+        card["photo"], source="bot", shop=1,
+    )
+    db.set_sale_card(card["id"], "sending", listing_id)
+    listing = db.get_listing(listing_id)
+    text, markup = trading.shop_post(context, listing)
+    send = {"parse_mode": ParseMode.HTML, "reply_markup": markup, "read_timeout": 30,
+            **topic_kwargs("claimsales")}
+    try:
+        for attempt in range(4):
+            try:
+                if card["photo"]:
+                    msg = await context.bot.send_photo(group_id, card["photo"],
+                                                       caption=text, **send)
+                else:
+                    msg = await context.bot.send_message(group_id, text, **send)
+                break
+            except RetryAfter as slow:
+                if attempt == 3:
+                    raise
+                wait = slow.retry_after
+                wait = wait.total_seconds() if hasattr(wait, "total_seconds") else wait
+                await asyncio.sleep(wait + 1)
+    except Exception as exc:
+        logging.warning("Scheduled card %s wasn't posted: %s", card["id"], exc)
+        # off sale: if the post did get through on a timeout, its button is dead
+        db.remove_listing(listing_id)
+        db.set_sale_card(card["id"], "failed", listing_id)
+        return
+    db.set_listing_message(listing_id, msg.message_id)
+    db.set_sale_card(card["id"], "posted", listing_id)
+    listing = db.get_listing(listing_id)
+    if listing["status"] == "claimed":  # tapped before the message id was saved
+        await trading.edit_group_post_claimed(context, listing_id)
+    try:
+        await wants.notify_matches(context, [listing], msg.message_id)
+    except Exception:
+        pass
+
+
+async def _report(context, sale_id: int):
+    sale = db.get_sale(sale_id)
+    posted, failed = db.sale_cards(sale_id, ("posted",)), db.sale_cards(sale_id, ("failed",))
+    text = f"✅ <b>Sale #{sale_id} is up</b> — {len(posted)} card(s) in Claim Sales."
+    if failed:
+        text = (f"⚠️ <b>Sale #{sale_id}</b>: {len(posted)} card(s) posted, "
+                f"{len(failed)} not:\n{card_lines(failed)}\n\nThose aren't on sale. If one "
+                f"does appear in the topic, delete it — its button won't work. Check the "
+                f"Claim Sales topic still exists, then post them again.")
+    await _tell(context, sale, text)
+
+
+async def _tell(context, sale, text: str):
+    try:
+        await context.bot.send_message(sale["created_by"], text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+
+def register(application):
+    application.add_handler(ConversationHandler(
+        entry_points=[CommandHandler(["schedulesale", "schedule"], start)],
+        states={
+            CARDS: [
+                CommandHandler("done", done),
+                CommandHandler("undo", undo),
+                MessageHandler(~filters.COMMAND, got_card),
+            ],
+            WHEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_when)],
+            CONFIRM: [
+                CallbackQueryHandler(confirm, pattern=r"^sale:(go|time|drop)$"),
+                # typing a different time instead of tapping works too
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_when),
+            ],
+            ConversationHandler.TIMEOUT: [
+                MessageHandler(filters.ALL, timed_out),
+                CallbackQueryHandler(timed_out),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            MessageHandler(filters.COMMAND, other_command),
+        ],
+        conversation_timeout=60 * 60,
+    ))
+    application.add_handler(CommandHandler("scheduled", scheduled_cmd))
+    application.add_handler(CommandHandler("reschedule", reschedule_cmd))
+    application.add_handler(CallbackQueryHandler(sale_button, pattern=r"^drop:\d+:(now|del)$"))
