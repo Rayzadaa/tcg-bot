@@ -92,6 +92,8 @@ Both come back with `on` (`/memberlistings on` then `/settopic` the new topics;
 | `/claimsonly on\|off` | admins | anywhere | sell topic: admins post, members only reply "claim" (default on) |
 | `/adminonly` | admins | inside a topic | lock/unlock that topic so only admins can post; members' messages are removed with a note pointing them to General |
 | `/postlimit on\|off` | admins | anywhere | one WTS/WTB/trade post per member per day, admins exempt (default on) |
+| `/topbuyers [month\|last]` | anyone | anywhere (answered in DM) | top 10 by claim-sale cards bought: all time, this month or last month, with your own rank. Admins also see what each buyer spent. Counts cards sold (payment approved, or a claimed card marked sold); refunds via `/reopen`, admins and banned members don't count |
+| `/posttopbuyers [month\|last]` | admins | anywhere | posts that board in the Claim Sales topic, tagging the buyers, without amounts |
 | `/schedulesale` | admins | DM | prepare claim-sale cards now and have the bot post them at a set time (see below) |
 | `/scheduled`, `/reschedule <id> <time>` | admins | anywhere (answered in DM) | queued sales with ▶️ Post now / ❌ Cancel; move one, or revive a cancelled one |
 | `/reopen <id>` | admins | anywhere | release a claim / reopen a listing. Cancels the buyer's unpaid invoice and tells them; refused while payment proof is waiting; a paid card needs `/reopen <id> confirm` |

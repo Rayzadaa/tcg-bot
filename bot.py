@@ -25,6 +25,7 @@ from telegram.ext import (
 from datetime import time as dtime
 
 import admin
+import buyers
 import config
 import db
 import digest
@@ -92,6 +93,7 @@ Then in this chat:
 /invoice — choose delivery, get a PDF invoice + PayNow QR
 /address — save your shipping details (/deleteaddress removes them)
 /history — past paid invoices &amp; tracking numbers
+/topbuyers — who buys the most, and your rank
 [C]Pay within {claimhours} hours of claiming — unpaid claims go back on sale.
 
 <b>Events &amp; giveaways</b>
@@ -142,6 +144,8 @@ ADMIN_HELP = """
 /saleinterval 20 — seconds between the cards of a sale (default 10)
 /stock — claim-sales stock: ✏️ edit any card's name, price or details
 /offers — offers waiting on the admin team, with Accept / Counter / Decline
+/topbuyers — who buys the most, with spend (add month or last)
+/posttopbuyers — share it in Claim Sales, without amounts
 /orders — recent invoices &amp; payment status
 /invoicepdf &lt;id&gt; — a paid order's invoice + shipping address (sent to your DM)
 /ship &lt;invoice&gt; &lt;tracking&gt; [carrier] — mark shipped, buyer gets a DM
@@ -450,6 +454,7 @@ def register_all(application):
     digest.register(application)
     invites.register(application)
     offers.register(application)
+    buyers.register(application)
     schedule.register(application)  # before shop: its photos aren't payment proof
     shop.register(application)  # after trading so /sell photo steps keep priority
     admin.register(application)

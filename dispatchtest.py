@@ -899,6 +899,77 @@ async def test_price_links():
     check("a name with nothing to search for simply has no links", drawn("🔥🔥") == {})
 
 
+async def test_top_buyers():
+    section("🏆 Top buyers")
+    from datetime import datetime
+
+    import buyers
+    admin = USERS[ADMIN_A]
+    with db.get_conn() as conn:   # sales left by the sections above
+        conn.execute("UPDATE listings SET claimed_by = NULL WHERE status = 'closed'")
+    big, many, tie, banned = (person(8501, "Big <Spender>"), person(8502, "Many Cards"),
+                              person(8503, "Tied"), person(8504, "Banned One"))
+
+    def sold(who, price, shop_card=1, agreed=None):
+        lid = db.add_listing(ADMIN_A, "R", "sell", "Slab", "x", price, None, shop=shop_card)
+        db.claim_listing(lid, who["id"], who["first_name"])
+        if agreed:
+            db.set_agreed_price(lid, agreed)
+        db.close_listing(lid)
+        return lid
+
+    sold(big, "S$1,200", agreed=1000.0)
+    for _ in range(3):
+        refund = sold(many, "S$10")
+    for _ in range(2):
+        old = sold(tie, "S$5")
+    sold(banned, "S$1")
+    db.add_ban(8504, "Banned One", "x", ADMIN_A, "R")
+    sold(admin, "S$999")                       # an admin's own test purchase
+    sold(big, "S$50", shop_card=0)             # bought from a member, not the shop
+    waiting = db.add_listing(ADMIN_A, "R", "sell", "Unpaid", "x", "S$7", None, shop=1)
+    db.claim_listing(waiting, 8501, "Big")     # claimed, not paid
+
+    await send(private(admin, "/topbuyers")[0])
+    board = " ".join(NET.to(ADMIN_A))
+    check("ranked by cards bought, with each buyer's spend for admins",
+          "🥇 Many Cards — <b>3 cards</b> · S$30.00" in board
+          and "🥈 Tied — <b>2 cards</b>" in board
+          and "🥉 Big &lt;Spender&gt; — <b>1 card</b> · S$1,000.00" in board)
+    check("admins, banned members, unpaid claims and member sales don't count",
+          "RyanAdmin" not in board and "Banned One" not in board
+          and "3 customer(s) · 6 cards" in board)
+    await send(private(big, "/topbuyers")[0])
+    mine = " ".join(NET.to(8501))
+    check("members see the ranking and their own place, never amounts",
+          "You: #3 with 1 card" in mine and "Many Cards" in mine and "$" not in mine)
+
+    await send(private(big, "/posttopbuyers")[0])
+    refused = not any("TOP BUYERS" in t for t in NET.to(GROUP))
+    await send(private(admin, "/posttopbuyers")[0])
+    post = next(p for p in NET.sent() if "TOP BUYERS" in (p.get("text") or ""))
+    check("only admins can post it; it goes to Claim Sales without amounts",
+          refused and int(post["chat_id"]) == GROUP and "$" not in post["text"]
+          and int(post["message_thread_id"]) == CLAIM_TOPIC)
+
+    db.reopen_listing(refund)
+    rows = await buyers.ranking(type("C", (), {"bot": APP.bot})(), None, None)
+    check("a refunded card stops counting, and equal counts share a rank",
+          [(r["name"], r["cards"], r["rank"]) for r in rows[:2]]
+          == [("Many Cards", 2, 1), ("Tied", 2, 1)] and rows[2]["rank"] == 3)
+
+    # months are Singapore's: 31 Dec 5pm UTC is already January there
+    with db.get_conn() as conn:
+        conn.execute("UPDATE listings SET sold_at = '2026-12-31 17:00:00' WHERE id = ?", (old,))
+    at = datetime(2027, 1, 15, tzinfo=config.TZ)
+    label, start, end = buyers.period_bounds("last", at)
+    _, january, _ = buyers.period_bounds("month", at)
+    check("month boards use the group's own calendar",
+          (label, start, end) == ("December 2026", "2026-11-30 16:00:00", "2026-12-31 16:00:00")
+          and old in [r["id"] for r in db.sold_shop_cards(january)]
+          and old not in [r["id"] for r in db.sold_shop_cards(start, end)])
+
+
 async def test_simultaneous():
     """The bot handles updates in parallel; these arrive at the same instant."""
     section("Double taps and competing admins")
@@ -1046,6 +1117,7 @@ async def main():
     await test_payment_order()
     await test_scheduled_sales()
     await test_price_links()
+    await test_top_buyers()
     await test_simultaneous()
     await test_ban_through_dispatch()
     await test_every_command()

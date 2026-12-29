@@ -228,6 +228,19 @@ def init_db():
             conn.execute(
                 "UPDATE listings SET claimed_at = datetime('now') WHERE status = 'claimed'"
             )
+        if "sold_at" not in cols:
+            # sales made before this was recorded: use the paid invoice's date,
+            # else when the deal was logged, claimed or listed
+            conn.execute("ALTER TABLE listings ADD COLUMN sold_at TEXT")
+            conn.execute(
+                "UPDATE listings SET sold_at = COALESCE("
+                "(SELECT MAX(i.created_at) FROM invoices i WHERE i.status = 'paid' "
+                " AND i.user_id = listings.claimed_by "
+                " AND ',' || i.listing_ids || ',' LIKE '%,' || listings.id || ',%'), "
+                "(SELECT MAX(d.created_at) FROM deals d WHERE d.listing_id = listings.id "
+                " AND d.buyer_id = listings.claimed_by), claimed_at, created_at) "
+                "WHERE status = 'closed' AND claimed_by IS NOT NULL"
+            )
         event_cols = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
         if "end_time" not in event_cols:
             conn.execute("ALTER TABLE events ADD COLUMN end_time TEXT")
@@ -348,7 +361,7 @@ def reopen_listing(listing_id: int) -> bool:
     with get_conn() as conn:
         cur = conn.execute(
             "UPDATE listings SET status = 'open', claimed_by = NULL, "
-            "claimed_by_name = NULL, agreed_price = NULL "
+            "claimed_by_name = NULL, agreed_price = NULL, sold_at = NULL "
             "WHERE id = ? AND status IN ('claimed', 'closed')",
             (listing_id,),
         )
@@ -417,7 +430,22 @@ def user_open_listings(user_id: int):
 
 def close_listing(listing_id: int):
     with get_conn() as conn:
-        conn.execute("UPDATE listings SET status = 'closed' WHERE id = ?", (listing_id,))
+        conn.execute(  # closing a claimed card is what completes a sale
+            "UPDATE listings SET sold_at = CASE WHEN status = 'claimed' "
+            "THEN datetime('now') ELSE sold_at END, status = 'closed' WHERE id = ?",
+            (listing_id,),
+        )
+
+
+def sold_shop_cards(start=None, end=None):
+    """Claim-sale cards sold to a buyer in [start, end), oldest first."""
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM listings WHERE status = 'closed' AND claimed_by IS NOT NULL "
+            "AND (shop = 1 OR user_id < 0) AND (? IS NULL OR sold_at >= ?) "
+            "AND (? IS NULL OR sold_at < ?) ORDER BY sold_at, id",
+            (start, start, end, end),
+        ).fetchall()
 
 
 # ---------- scheduled claim sales ----------
