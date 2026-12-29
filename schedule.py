@@ -15,7 +15,13 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    ReplyParameters,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter
 from telegram.ext import (
@@ -48,6 +54,7 @@ from helpers import (
 CARDS, WHEN, CONFIRM = range(30, 33)
 
 MAX_CARDS = 30
+ALBUM_WAIT_SECONDS = 1.5     # for the rest of an album's photos to arrive
 MAX_DAYS_AHEAD = 90
 CHECK_EVERY_SECONDS = 15
 DEFAULT_INTERVAL = 10        # seconds between cards (/saleinterval)
@@ -145,9 +152,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         )
         return ConversationHandler.END
     context.user_data["sale_cards"] = []
+    context.user_data["sale_albums"] = {}
     await update.message.reply_text(
         "🗓 <b>Schedule a claim sale</b>\n\n"
-        "Send me the cards one by one: a photo, with this as its caption:\n\n"
+        "Send me the cards one by one. For front and back, pick both photos and send "
+        "them together. Use this as the caption:\n\n"
         f"<pre>{esc(trading.CLAIM_TEMPLATE)}</pre>\n"
         f"Up to {MAX_CARDS} cards. Nobody sees them until the sale.\n\n"
         "/undo removes the last card · /done when that's all of them · /cancel to stop",
@@ -156,61 +165,131 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return CARDS
 
 
-async def got_card(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    msg = update.message
-    cards = context.user_data.setdefault("sale_cards", [])
-    text = (msg.caption or msg.text or "").strip()
+# Telegram delivers an album (front + back) as separate messages, in any order,
+# with the caption on just one of them. They're put back together by album id.
 
+def _photos_of(context, album) -> dict:
+    """{message id: file id} of one album in this draft, shared by its photos."""
+    return context.user_data.setdefault("sale_albums", {}).setdefault(
+        album, {"photos": {}, "captioned": False})
+
+
+async def got_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # returns None throughout (= stay in this step): a slow album photo that
+    # finishes after /done mustn't drag the conversation back here
+    msg = update.message
+    text = (msg.caption or msg.text or "").strip()
     if msg.document or (not msg.photo and not msg.text):
         await msg.reply_text("Please send the card as a normal photo, not as a file.")
-        return CARDS
+        return
+    if msg.media_group_id:
+        album = _photos_of(context, msg.media_group_id)
+        album["photos"][msg.message_id] = msg.photo[-1].file_id
+        if not text:
+            first = len(album["photos"]) == 1
+            await asyncio.sleep(ALBUM_WAIT_SECONDS)  # its captioned photo may follow
+            if album["captioned"] or not first:
+                return
     if not text:
         await msg.reply_text(
-            "That photo has no caption, so I don't know the card or its price — it isn't "
-            "added. Send it again with the caption filled in."
+            "There's no caption, so I don't know the card or its price — it isn't added. "
+            "Send it again with the caption filled in.\n\n"
+            "For front and back, pick both photos at once and send them together with one "
+            "caption."
         )
-        return CARDS
+        return
+    await _add_card(msg, context, text)
+
+
+def _read_card(text: str):
+    """(card, details, price) from a caption, or the reason it can't be used."""
     if trading.looks_like_address(text):
-        await msg.reply_text("🔒 That looks like someone's address, so I didn't add it.")
-        return CARDS
+        return None, "that looks like someone's address."
     parsed = trading.parse_listing_fields(text)
-    if parsed is None or read_amount(parsed[2], bare_ok=True) is None:
-        problem = (f"I couldn't read the price «{esc(parsed[2][:40])}»." if parsed and parsed[2]
-                   else "There's no Price line." if parsed else "There's no Card line.")
+    if parsed is None:
+        return None, "there's no Card line."
+    if not parsed[2]:
+        return None, "there's no Price line."
+    if read_amount(parsed[2], bare_ok=True) is None:
+        return None, f"I couldn't read the price «{esc(parsed[2][:40])}»."
+    return (parsed[0], parsed[1], parsed[2][:60]), None
+
+
+async def _add_card(msg, context, text: str):
+    cards = context.user_data.setdefault("sale_cards", [])
+    album = _photos_of(context, msg.media_group_id) if msg.media_group_id else None
+    if album:
+        album["captioned"] = True
+    fields, problem = _read_card(text)
+    if problem:
         await msg.reply_text(
-            f"⚠️ Not added: {problem} Send it again like this:\n\n"
+            f"⚠️ Not added: {problem} Edit the caption, or send it again, like this:\n\n"
             f"<pre>Card: Pikachu V\nPrice: S$110\nGrade: PSA 10\nDetails: 25th Anniv</pre>",
             parse_mode=ParseMode.HTML,
         )
-        return CARDS
+        return
     if len(cards) >= MAX_CARDS:
         await msg.reply_text(
             f"That's the limit of {MAX_CARDS} cards for one sale. Send /done, then start "
             f"another with /schedulesale for the rest."
         )
-        return CARDS
-
-    card, details, price = parsed
-    cards.append({"card": card, "details": details, "price": price[:60],
-                  "photo": msg.photo[-1].file_id if msg.photo else None,
-                  "order": msg.message_id})
-    note = "" if msg.photo else " (no photo)"
+        return
+    card, details, price = fields
+    photos = album["photos"] if album else (
+        {msg.message_id: msg.photo[-1].file_id} if msg.photo else {})
+    cards.append({"card": card, "details": details, "price": price,
+                  "photos": photos, "order": msg.message_id})
+    number = len(cards)
+    if album:
+        await asyncio.sleep(ALBUM_WAIT_SECONDS)  # so the count below is right
+    note = " · no photo" if not photos else (
+        f" · {len(photos)} photos" if len(photos) > 1 else "")
     await msg.reply_text(
-        f"✅ Card {len(cards)}: <b>{esc(card)}</b> — {money(price)}{note}\n"
+        f"✅ Card {number}: <b>{esc(card)}</b> — {money(price)}{note}\n"
         f"Send the next one, or /done.",
         parse_mode=ParseMode.HTML,
     )
-    return CARDS
 
 
-async def undo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+async def edited_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """A caption corrected in the DM while the sale is being prepared — ignoring
+    it would put the old price on sale."""
+    cards = context.user_data.get("sale_cards")
+    msg = update.edited_message
+    text = (msg.caption or msg.text or "").strip()
+    if cards is None or not text or text.startswith("/"):
+        return
+    number, mine = next(((i, c) for i, c in enumerate(cards, 1)
+                         if c["order"] == msg.message_id), (0, None))
+    if mine is None:
+        # one that wasn't added because of its caption; anything else they edit
+        # (a time, a chat message) has no Card line and is left alone
+        if trading.parse_listing_fields(text):
+            await _add_card(msg, context, text)
+        return
+    if msg.photo:
+        mine["photos"][msg.message_id] = msg.photo[-1].file_id
+    fields, problem = _read_card(text)
+    if problem:
+        await msg.reply_text(
+            f"⚠️ Card {number} is unchanged — {problem} It's still "
+            f"<b>{esc(mine['card'])}</b> at {money(mine['price'])}.", parse_mode=ParseMode.HTML)
+        return
+    if fields == (mine["card"], mine["details"], mine["price"]):
+        return
+    mine["card"], mine["details"], mine["price"] = fields
+    await msg.reply_text(
+        f"✏️ Card {number} is now <b>{esc(mine['card'])}</b> — {money(mine['price'])}",
+        parse_mode=ParseMode.HTML)
+
+
+async def undo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cards = context.user_data.get("sale_cards") or []
     if not cards:
         await update.message.reply_text("There's nothing to remove yet.")
-        return CARDS
+        return
     gone = cards.pop()
     await update.message.reply_text(f"↩️ Removed {gone['card']}. {len(cards)} card(s) left.")
-    return CARDS
 
 
 async def done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -295,6 +374,8 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         await query.answer("That time has passed")
         await query.edit_message_text("⏰ That time has just passed. Send a new one, e.g. 9pm")
         return WHEN
+    for card in cards:  # in the order they were in the album
+        card["photo"] = ",".join(card["photos"][i] for i in sorted(card["photos"])) or None
     sale_id = db.add_sale(when, query.from_user.id, display_name(query.from_user), cards)
     if now:
         await query.answer("Posting…")
@@ -496,46 +577,74 @@ async def post_sale(context, sale_id: int):
         await _report(context, sale_id)
 
 
+async def _patiently(send):
+    """Runs a send, waiting out Telegram's 'slow down' replies."""
+    for attempt in range(4):
+        try:
+            return await send()
+        except RetryAfter as slow:
+            if attempt == 3:
+                raise
+            wait = slow.retry_after
+            wait = wait.total_seconds() if hasattr(wait, "total_seconds") else wait
+            await asyncio.sleep(wait + 1)
+
+
 async def _post_card(context, card):
-    group_id = db.get_group_id()
+    bot, group_id = context.bot, db.get_group_id()
+    photos = [p for p in (card["photo"] or "").split(",") if p]
+    album = len(photos) > 1
     listing_id = db.add_listing(
-        # the shop's own stock, like a card an anonymous admin posts by hand
+        # the shop's own stock, like a card an anonymous admin posts by hand.
+        # Telegram can't put buttons on an album, so front + back goes up the way
+        # a hand-posted one does: the photos, then a reply with the buttons
         group_id, "Admin Team", "sell", card["card"], card["details"], card["price"],
-        card["photo"], source="bot", shop=1,
+        photos[0] if photos else None, source="member" if album else "bot", shop=1,
     )
     db.set_sale_card(card["id"], "sending", listing_id)
     listing = db.get_listing(listing_id)
-    text, markup = trading.shop_post(context, listing)
-    send = {"parse_mode": ParseMode.HTML, "reply_markup": markup, "read_timeout": 30,
-            **topic_kwargs("claimsales")}
+    where = {"read_timeout": 30, **topic_kwargs("claimsales")}
+    shown = []
     try:
-        for attempt in range(4):
-            try:
-                if card["photo"]:
-                    msg = await context.bot.send_photo(group_id, card["photo"],
-                                                       caption=text, **send)
-                else:
-                    msg = await context.bot.send_message(group_id, text, **send)
-                break
-            except RetryAfter as slow:
-                if attempt == 3:
-                    raise
-                wait = slow.retry_after
-                wait = wait.total_seconds() if hasattr(wait, "total_seconds") else wait
-                await asyncio.sleep(wait + 1)
+        if album:
+            media = [InputMediaPhoto(p, caption=trading.listing_text(listing) if not i else None,
+                                     parse_mode=ParseMode.HTML)
+                     for i, p in enumerate(photos)]
+            shown = await _patiently(lambda: bot.send_media_group(group_id, media, **where))
+            # a "claim" reply to the back of the card counts as well
+            db.note_album([m.message_id for m in shown], f"sale-card-{card['id']}")
+            text, markup = trading.member_reply(context, listing)
+            msg = await _patiently(lambda: bot.send_message(
+                group_id, text, parse_mode=ParseMode.HTML, reply_markup=markup,
+                # part of the same post: the photos have already notified everyone
+                disable_notification=True,
+                reply_parameters=ReplyParameters(shown[0].message_id,
+                                                 allow_sending_without_reply=True), **where))
+        else:
+            text, markup = trading.shop_post(context, listing)
+            style = {"parse_mode": ParseMode.HTML, "reply_markup": markup, **where}
+            msg = await _patiently(
+                (lambda: bot.send_photo(group_id, photos[0], caption=text, **style)) if photos
+                else (lambda: bot.send_message(group_id, text, **style)))
     except Exception as exc:
         logging.warning("Scheduled card %s wasn't posted: %s", card["id"], exc)
         # off sale: if the post did get through on a timeout, its button is dead
         db.remove_listing(listing_id)
         db.set_sale_card(card["id"], "failed", listing_id)
+        for photo in shown:  # photos nobody could buy from
+            try:
+                await bot.delete_message(group_id, photo.message_id)
+            except Exception:
+                pass
         return
-    db.set_listing_message(listing_id, msg.message_id)
+    first = shown[0].message_id if shown else None
+    db.set_listing_message(listing_id, msg.message_id, source_message_id=first)
     db.set_sale_card(card["id"], "posted", listing_id)
     listing = db.get_listing(listing_id)
     if listing["status"] == "claimed":  # tapped before the message id was saved
         await trading.edit_group_post_claimed(context, listing_id)
     try:
-        await wants.notify_matches(context, [listing], msg.message_id)
+        await wants.notify_matches(context, [listing], first or msg.message_id)
     except Exception:
         pass
 
@@ -560,6 +669,9 @@ async def _tell(context, sale, text: str):
 
 
 def register(application):
+    # before the rule that ignores edits in DM (group -2)
+    application.add_handler(MessageHandler(
+        filters.UpdateType.EDITED_MESSAGE & filters.ChatType.PRIVATE, edited_card), group=-3)
     application.add_handler(ConversationHandler(
         entry_points=[CommandHandler(["schedulesale", "schedule"], start)],
         states={

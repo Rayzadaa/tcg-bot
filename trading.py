@@ -487,6 +487,9 @@ async def marketplace_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     user_is_admin = is_anon_admin or await is_group_admin(context, msg.from_user.id)
+    if user_is_admin and msg.media_group_id:
+        # front + back: a "claim" reply to either photo should find the card
+        db.note_album([msg.message_id], msg.media_group_id)
 
     # claims-only mode: members may ONLY reply "claim" (or "offer <amount>",
     # which the offers handler picks up next) in the claim-sales topic

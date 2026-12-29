@@ -124,6 +124,19 @@ class Recorder(BaseRequest):
         elif name in ("sendMessage", "forwardMessage", "editMessageText",
                       "editMessageCaption"):
             r = self._message(p)
+        elif name == "sendMediaGroup":
+            media = p["media"] if isinstance(p["media"], list) else json.loads(p["media"])
+            p["media"] = media
+            for item in media:
+                broken = tgrules.check(name, item.get("caption"), item.get("parse_mode"),
+                                       caption=True)
+                if broken:
+                    return 400, json.dumps({"ok": False, "error_code": 400,
+                                            "description": broken}).encode()
+            r = [self._message({"chat_id": p["chat_id"]}, photo=[
+                {"file_id": "x", "file_unique_id": "x", "width": 1, "height": 1}])
+                 for _ in media]
+            p["sent_ids"] = [m["message_id"] for m in r]
         elif name in ("sendPhoto", "sendDocument"):
             r = self._message(p, photo=[{"file_id": "x", "file_unique_id": "x",
                                          "width": 1, "height": 1}])
@@ -225,10 +238,12 @@ def private(sender, text, edit_of=None):
             ("edited_message" if edit_of else "message"): m}, mid
 
 
-def private_photo(sender, caption=None):
+def private_photo(sender, caption=None, album=None, edit_of=None):
     """A photo in DM — a payment screenshot, or a card being scheduled."""
-    upd, mid = private(sender, "x")
-    m = upd["message"]
+    upd, mid = private(sender, "x", edit_of=edit_of)
+    m = upd["edited_message" if edit_of else "message"]
+    if album:
+        m["media_group_id"] = album
     del m["text"]
     m["photo"] = [{"file_id": f"f{mid}", "file_unique_id": f"q{mid}", "width": 9, "height": 9}]
     if caption:
@@ -859,6 +874,115 @@ async def test_scheduled_sales():
           bare.hour == 20 and timedelta(0) < bare - now <= timedelta(days=1))
 
 
+async def test_front_and_back():
+    section("Front and back photos")
+    import schedule
+    admin, bob = USERS[ADMIN_A], USERS[888]
+    real = schedule.interval, schedule.ALBUM_WAIT_SECONDS
+    schedule.interval, schedule.ALBUM_WAIT_SECONDS = (lambda: 0), 0.05
+
+    async def at_once(*updates):
+        helpers._admin_cache["ts"] = 0
+        NET.calls.clear()
+        await asyncio.gather(*(APP.process_update(Update.de_json(u, APP.bot))
+                               for u in updates))
+
+    def mid(upd):
+        return (upd.get("message") or upd["edited_message"])["message_id"]
+
+    caption = "Card: Scizor No.212 CoroCoro\nPrice: S$65\nGrade: NM\nDetails: Promo"
+    try:
+        await send(private(admin, "/schedulesale")[0])
+        front, back = private_photo(admin, caption, album="A1"), private_photo(admin, album="A1")
+        await at_once(front, back)
+        check("front + back with one caption is one card, with no complaint",
+              len(NET.to(ADMIN_A)) == 1 and "Card 1" in NET.to(ADMIN_A)[0]
+              and "2 photos" in NET.to(ADMIN_A)[0])
+        first, last = private_photo(admin, album="A2"), private_photo(
+            admin, "Card: Snorlax VMAX\nPrice: 30", album="A2")
+        await at_once(first, last)
+        check("...also when the caption is on the last photo",
+              len(NET.to(ADMIN_A)) == 1 and "Card 2" in NET.to(ADMIN_A)[0]
+              and "2 photos" in NET.to(ADMIN_A)[0])
+        await at_once(private_photo(admin, album="A3"), private_photo(admin, album="A3"))
+        check("an album with no caption at all is explained once",
+              len(NET.to(ADMIN_A)) == 1 and "no caption" in NET.to(ADMIN_A)[0])
+        bad = private_photo(admin, "Card: Fixable\nPrice: ask", album="A4")
+        await at_once(bad, private_photo(admin, album="A4"))
+        once = len(NET.to(ADMIN_A)) == 1 and "couldn't read the price" in NET.to(ADMIN_A)[0]
+        await send(private_photo(admin, "Card: Fixable\nPrice: 12", album="A4",
+                                 edit_of=mid(bad)))
+        check("a refused caption can simply be edited, and keeps both photos",
+              once and any("Card 3" in t and "2 photos" in t for t in NET.to(ADMIN_A)))
+        await send(private_photo(admin, caption.replace("65", "70"), album="A1",
+                                 edit_of=mid(front)))
+        updated = any("Card 1 is now" in t and "S$70.00" in t for t in NET.to(ADMIN_A))
+        await send(private_photo(admin, "SOLD", album="A1", edit_of=mid(front)))
+        check("editing a caption updates that card; a broken edit changes nothing",
+              updated and any("Card 1 is unchanged" in t and "S$70.00" in t
+                              for t in NET.to(ADMIN_A)))
+
+        await send(private(admin, "/done")[0])
+        await send(private(admin, "now")[0])
+        listed = any("Scizor" in t and "S$70.00" in t for t in NET.to(ADMIN_A))
+        await send(button(admin, "sale:go"))
+        for _ in range(400):
+            if not schedule._posting:
+                break
+            await asyncio.sleep(0.01)
+        albums = NET.sent("sendMediaGroup")
+        order = [m["media"] for m in albums[0]["media"]]
+        check("each goes up as an album: front then back, caption on the front",
+              listed and len(albums) == 3 and not NET.sent("sendPhoto")
+              and order == [f"f{mid(front)}", f"f{mid(back)}"]
+              and "Scizor" in albums[0]["media"][0]["caption"]
+              and not albums[0]["media"][1].get("caption")
+              and int(albums[0]["message_thread_id"]) == CLAIM_TOPIC)
+        listing = db.search_listings("Scizor No.212")[0]
+        reply = next(p for p in NET.sent() if f"#{listing['id']} " in (p.get("text") or ""))
+        check("...followed by its buttons, as a silent reply so it pings once",
+              f"buy:{listing['id']}" in dict(_buttons(reply)).values()
+              and int(reply["reply_parameters"]["message_id"]) == albums[0]["sent_ids"][0]
+              and reply["disable_notification"] and not albums[0].get("disable_notification"))
+
+        # claiming it
+        await send(group_post(bob, text="claim", topic=CLAIM_TOPIC,
+                              reply_to=albums[0]["sent_ids"][1])[0])
+        redraw = [p for p in NET.sent("editMessageText")
+                  if int(p["message_id"]) == listing["message_id"]]
+        check("replying 'claim' to the back photo works too",
+              db.get_listing(listing["id"])["claimed_by"] == 888
+              and redraw and "claimed by Bob" in redraw[-1]["text"])
+        await send(group_post(admin, caption="Card: By Hand\nPrice: S$8", photo=True,
+                              topic=CLAIM_TOPIC, media_group_id="H1")[0])
+        upd, hand_back = group_post(admin, photo=True, topic=CLAIM_TOPIC, media_group_id="H1")
+        await send(upd)
+        await send(group_post(bob, text="claim", topic=CLAIM_TOPIC, reply_to=hand_back)[0])
+        by_hand = [r for r in db.shop_listings(500) if r["card"] == "By Hand"]
+        check("...and on an album an admin posted by hand",
+              len(by_hand) == 1 and by_hand[0]["claimed_by"] == 888)
+
+        # the buttons can't be sent: no orphaned photos, nothing left on sale
+        sale = db.add_sale("2020-01-01 00:00:00", ADMIN_A, "R", [
+            {"card": "Half Up <", "details": "x" * 200, "price": "S$5", "photo": "a,b"}])
+        db.set_sale_status(sale, "posting", ("scheduled",))
+        real_reply = schedule.trading.member_reply
+        schedule.trading.member_reply = lambda *a, **k: ("<bad", None)
+        problems = len(tgrules.PROBLEMS)
+        NET.calls.clear()
+        try:
+            await schedule.post_sale(type("Ctx", (), {"bot": APP.bot})(), sale)
+        finally:
+            schedule.trading.member_reply = real_reply
+            del tgrules.PROBLEMS[problems:]
+        up = NET.sent("sendMediaGroup")[0]["sent_ids"]
+        check("if its buttons can't be posted, the photos are removed and it's reported",
+              set(up) <= set(NET.deleted()) and not db.search_listings("Half Up")
+              and any("Half Up" in t for t in NET.to(ADMIN_A)))
+    finally:
+        schedule.interval, schedule.ALBUM_WAIT_SECONDS = real
+
+
 async def test_price_links():
     section("📈 Last-sold links")
     from urllib.parse import parse_qs, urlsplit
@@ -1116,6 +1240,7 @@ async def main():
     await test_claim_and_offer_buttons()
     await test_payment_order()
     await test_scheduled_sales()
+    await test_front_and_back()
     await test_price_links()
     await test_top_buyers()
     await test_simultaneous()

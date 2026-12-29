@@ -114,9 +114,14 @@ def init_db():
                 card       TEXT NOT NULL,
                 details    TEXT NOT NULL,
                 price      TEXT NOT NULL,
-                photo      TEXT,
+                photo      TEXT,   -- file ids, comma-separated: front,back
                 status     TEXT NOT NULL DEFAULT 'pending',  -- pending/sending/posted/failed
                 listing_id INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS album_photos (    -- group messages of one album
+                message_id INTEGER PRIMARY KEY,
+                album      TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS addresses (
@@ -326,21 +331,29 @@ def seconds_since_last_post(user_id: int, kind: str) -> float | None:
 
 
 def listings_by_message(message_id: int):
-    """Every listing attached to a group message — a bundle post has several."""
+    """Every listing attached to a group message — a bundle post has several.
+    Any photo of an album stands for its listing, not just the captioned one."""
     with get_conn() as conn:
         return conn.execute(
             "SELECT * FROM listings WHERE message_id = ? OR source_message_id = ? "
+            "OR source_message_id IN (SELECT o.message_id FROM album_photos o "
+            "JOIN album_photos p ON p.album = o.album WHERE p.message_id = ?) "
             "ORDER BY id",
-            (message_id, message_id),
+            (message_id, message_id, message_id),
         ).fetchall()
 
 
 def find_listing_by_message(message_id: int):
+    found = listings_by_message(message_id)
+    return found[0] if found else None
+
+
+def note_album(message_ids, album: str):
     with get_conn() as conn:
-        return conn.execute(
-            "SELECT * FROM listings WHERE message_id = ? OR source_message_id = ?",
-            (message_id, message_id),
-        ).fetchone()
+        conn.executemany(
+            "INSERT OR REPLACE INTO album_photos (message_id, album) VALUES (?, ?)",
+            [(m, album) for m in message_ids],
+        )
 
 
 def claim_listing(listing_id: int, user_id: int, user_name: str) -> bool:

@@ -147,7 +147,7 @@ the right card. The bot doesn't fetch prices itself. Cards already in the topic 
 the links about a minute after the update is deployed.
 
 **Scheduled sales.** `/schedulesale` in DM: send each card as a photo with the usual
-template caption (up to 30; `/undo` drops the last), `/done`, then a time such as
+template caption — front and back sent together as an album count as one card — (up to 30; `/undo` drops the last), `/done`, then a time such as
 `now`, `8pm`, `tomorrow 7:30pm`, `fri 8pm` or `25/12 8pm`. The bot shows the cards with the
 exact prices buyers will be charged before you confirm. At that time it posts them to
 the Claim Sales topic, 10 seconds apart (`/saleinterval <4–600>` changes it; Telegram
@@ -156,6 +156,10 @@ allows no faster), each with 🛒 Claim and
 Sales survive restarts: one interrupted half way continues with the cards that hadn't
 gone out and never repeats a card, and if the bot was offline for over 2 hours past the
 time it asks you instead of posting late.
+
+For front and back, send both photos together as one album with a single caption. It
+goes up as an album followed by its buttons, since Telegram can't put buttons on an
+album. Editing a caption in the DM before you confirm updates that card.
 
 **Prices.** The Price line is what the buyer's cart and invoice charge. `S$110`,
 `110`, `S$1,200`, `SGD 2,500` and `S$1.2k` all read correctly. A price the bot can't
