@@ -4,6 +4,7 @@ the bot posts them to the Claim Sales topic when it comes round.
 /schedulesale  — send the cards (photo + the usual template), /done, a time
 /scheduled     — what's queued, with Post now / Cancel
 /reschedule 3 fri 8pm — move one (or revive a cancelled one)
+/saleinterval 20 — seconds between cards, so a sale doesn't flood the topic
 
 Everything lives in the database, so a restart or deploy loses nothing: a sale
 that's due is picked up within seconds, and one interrupted half way carries on
@@ -11,6 +12,7 @@ with the cards that hadn't gone out. A card is never posted twice.
 """
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -48,11 +50,13 @@ CARDS, WHEN, CONFIRM = range(30, 33)
 MAX_CARDS = 30
 MAX_DAYS_AHEAD = 90
 CHECK_EVERY_SECONDS = 15
-POST_GAP_SECONDS = 3.2       # Telegram allows ~20 messages a minute per group
+DEFAULT_INTERVAL = 10        # seconds between cards (/saleinterval)
+MIN_INTERVAL, MAX_INTERVAL = 4, 600   # Telegram allows ~20 messages a minute per group
 LATE_LIMIT = timedelta(hours=2)   # later than this (bot was down): ask, don't post
 
 _posting = set()             # sales this process is posting right now
 _post_lock = asyncio.Lock()  # one at a time: they share the group's rate limit
+_last_post = [0.0]           # when a card last went up, across all sales
 
 
 # ---------- small helpers ----------
@@ -69,6 +73,22 @@ def parse_time(text: str):
     now = datetime.now(config.TZ)
     when = now.replace(hour=bare.hour, minute=bare.minute, second=0, microsecond=0)
     return when if when > now else when + timedelta(days=1)
+
+
+def interval() -> int:
+    try:
+        value = int(db.get_setting("sale_interval", DEFAULT_INTERVAL))
+    except ValueError:
+        return DEFAULT_INTERVAL
+    return min(MAX_INTERVAL, max(MIN_INTERVAL, value))
+
+
+async def _wait_turn():
+    """Holds the next card until the interval since the last one has passed —
+    also between two sales that are due together."""
+    wait = _last_post[0] + interval() - time.monotonic()
+    if _last_post[0] and wait > 0:
+        await asyncio.sleep(wait)
 
 
 def time_problem(when) -> str | None:
@@ -98,8 +118,8 @@ def card_lines(cards) -> str:
 
 
 def _minutes(n_cards: int) -> str:
-    seconds = n_cards * POST_GAP_SECONDS
-    return "a few seconds" if seconds < 20 else (
+    seconds = (n_cards - 1) * interval()
+    return "a few seconds" if seconds < 15 else (
         "under a minute" if seconds < 60 else f"about {seconds / 60:.0f} min")
 
 
@@ -202,7 +222,7 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     cards.sort(key=lambda c: c["order"])
     await update.message.reply_text(
         f"👍 {len(cards)} card(s). <b>When should they go up?</b>\n"
-        f"Try: 8pm · tomorrow 7:30pm · fri 8pm · 25/12 8pm",
+        f"Try: now · 8pm · tomorrow 7:30pm · fri 8pm · 25/12 8pm",
         parse_mode=ParseMode.HTML,
     )
     return WHEN
@@ -211,22 +231,27 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 # ---------- the time, and confirming ----------
 
 async def got_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    when = parse_time(update.message.text)
-    problem = time_problem(when)
+    now = update.message.text.strip().lower() in ("now", "right now", "immediately")
+    when = None if now else parse_time(update.message.text)
+    problem = None if now else time_problem(when)
     if problem:
         await update.message.reply_text(problem)
         return WHEN
     cards = context.user_data.get("sale_cards") or []
     if not cards:
         return await _lost_draft(update)
-    context.user_data["sale_when"] = to_utc(when)
+    context.user_data["sale_when"] = "now" if now else to_utc(when)
+    title = ("▶️ <b>Straight away</b>" if now else
+             f"🗓 <b>{local_time_label(to_utc(when))}</b> ({when:%A})")
+    spacing = (f"They go up {interval()} seconds apart ({_minutes(len(cards))} in all) — "
+               f"/saleinterval changes that. " if len(cards) > 1 else "")
     await update.message.reply_text(
-        f"🗓 <b>{local_time_label(to_utc(when))}</b> ({when:%A})\n\n{card_lines(cards)}\n\n"
-        f"These are the prices buyers will be charged. Posting all of them takes "
-        f"{_minutes(len(cards))}.",
+        f"{title}\n\n{card_lines(cards)}\n\n"
+        f"These are the prices buyers will be charged. {spacing}",
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ Schedule it", callback_data="sale:go")],
+            [InlineKeyboardButton("✅ Post now" if now else "✅ Schedule it",
+                                  callback_data="sale:go")],
             [InlineKeyboardButton("🕒 Change time", callback_data="sale:time"),
              InlineKeyboardButton("❌ Discard", callback_data="sale:drop")],
         ]),
@@ -262,12 +287,24 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not await is_group_admin(context, query.from_user.id):
         await query.answer("Admins only.", show_alert=True)
         return ConversationHandler.END
-    if when <= to_utc(datetime.now(config.TZ)):  # they left the menu open too long
+    now = when == "now"
+    if now:
+        when = to_utc(datetime.now(config.TZ))
+    elif when <= to_utc(datetime.now(config.TZ)):  # they left the menu open too long
         context.user_data.update(sale_cards=cards, sale_when=None)
         await query.answer("That time has passed")
         await query.edit_message_text("⏰ That time has just passed. Send a new one, e.g. 9pm")
         return WHEN
     sale_id = db.add_sale(when, query.from_user.id, display_name(query.from_user), cards)
+    if now:
+        await query.answer("Posting…")
+        await query.edit_message_text(
+            f"📤 <b>Sale #{sale_id}</b> is going up now — {len(cards)} card(s), "
+            f"{interval()} seconds apart. I'll DM you when they're all up. "
+            f"/scheduled → Cancel stops the rest.", parse_mode=ParseMode.HTML)
+        if db.set_sale_status(sale_id, "posting", ("scheduled",)):
+            launch(context, sale_id)
+        return ConversationHandler.END
     await query.answer("Scheduled ✅")
     await query.edit_message_text(
         f"✅ <b>Sale #{sale_id} scheduled</b> — {len(cards)} card(s) on "
@@ -388,6 +425,26 @@ async def reschedule_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                          f"🗓 Sale #{sale_id} now goes up on {local_time_label(to_utc(when))}.")
 
 
+async def interval_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/saleinterval 20 — seconds between the cards of a sale."""
+    if not await is_group_admin(context, update.effective_user.id):
+        await admin_only_notice(update, context, "Changing the sale interval")
+        return
+    arg = context.args[0].lower().rstrip("s") if context.args else ""
+    if not (arg.isascii() and arg.isdigit()
+            and MIN_INTERVAL <= int(arg) <= MAX_INTERVAL):
+        await dm_or_redirect(
+            update, context,
+            f"Cards in a sale go up {interval()} seconds apart.\n"
+            f"To change it: /saleinterval 20 ({MIN_INTERVAL}–{MAX_INTERVAL} seconds)")
+        return
+    db.set_setting("sale_interval", arg)
+    await dm_or_redirect(
+        update, context,
+        f"✅ Cards in a sale now go up {interval()} seconds apart — 10 cards take "
+        f"{_minutes(10)}. A sale that's going up right now slows down or speeds up too.")
+
+
 # ---------- posting ----------
 
 def launch(context, sale_id: int):
@@ -426,11 +483,12 @@ async def post_sale(context, sale_id: int):
     try:
         async with _post_lock:
             for card in db.sale_cards(sale_id, ("pending",)):
+                await _wait_turn()
                 if db.get_sale(sale_id)["status"] != "posting":
                     break  # cancelled half way
                 if db.take_sale_card(card["id"]):
                     await _post_card(context, card)
-                    await asyncio.sleep(POST_GAP_SECONDS)
+                    _last_post[0] = time.monotonic()
         finished = db.set_sale_status(sale_id, "posted", ("posting",))
     finally:
         _posting.discard(sale_id)
@@ -529,4 +587,5 @@ def register(application):
     ))
     application.add_handler(CommandHandler("scheduled", scheduled_cmd))
     application.add_handler(CommandHandler("reschedule", reschedule_cmd))
+    application.add_handler(CommandHandler("saleinterval", interval_cmd))
     application.add_handler(CallbackQueryHandler(sale_button, pattern=r"^drop:\d+:(now|del)$"))

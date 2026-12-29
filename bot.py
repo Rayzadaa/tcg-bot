@@ -139,6 +139,7 @@ ADMIN_HELP = """
 [I]/resetinvites — start a new invite-contest season
 /schedulesale — prepare claim-sale cards now, I post them at the time you pick
 /scheduled · /reschedule &lt;id&gt; fri 8pm — see, post early, cancel or move them
+/saleinterval 20 — seconds between the cards of a sale (default 10)
 /stock — claim-sales stock: ✏️ edit any card's name, price or details
 /offers — offers waiting on the admin team, with Accept / Counter / Decline
 /orders — recent invoices &amp; payment status

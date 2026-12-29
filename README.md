@@ -133,6 +133,10 @@ pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
 release a backed-out claim with `/reopen <id>`. Turn the restriction off with
 `/claimsonly off` (claims still work, members can also chat/post).
 
+**Posting a batch without flooding the topic.** The bot can't slow down cards you post
+by hand, so for several at once use `/schedulesale` and answer `now`: they start going
+up immediately with the same interval between them.
+
 **📈 Price links.** Every claim-sale card also has **eBay last sold** (sold items for
 that card and grade, newest first) and **SNKRDUNK** (its trading-card search for the
 card; sales history is on the card's page there). They're searches built from the
@@ -142,9 +146,10 @@ the links about a minute after the update is deployed.
 
 **Scheduled sales.** `/schedulesale` in DM: send each card as a photo with the usual
 template caption (up to 30; `/undo` drops the last), `/done`, then a time such as
-`8pm`, `tomorrow 7:30pm`, `fri 8pm` or `25/12 8pm`. The bot shows the cards with the
+`now`, `8pm`, `tomorrow 7:30pm`, `fri 8pm` or `25/12 8pm`. The bot shows the cards with the
 exact prices buyers will be charged before you confirm. At that time it posts them to
-the Claim Sales topic, about 3 seconds apart (Telegram's limit), each with 🛒 Claim and
+the Claim Sales topic, 10 seconds apart (`/saleinterval <4–600>` changes it; Telegram
+allows no faster), each with 🛒 Claim and
 💰 Offer on its own post, then DMs you. Nothing is visible or searchable before then.
 Sales survive restarts: one interrupted half way continues with the cards that hadn't
 gone out and never repeats a card, and if the bot was offline for over 2 hours past the

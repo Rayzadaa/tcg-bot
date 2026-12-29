@@ -629,7 +629,7 @@ async def test_scheduled_sales():
 
     import schedule
     admin, bob = USERS[ADMIN_A], USERS[888]
-    schedule.POST_GAP_SECONDS = 0
+    real_interval, schedule.interval = schedule.interval, lambda: 0
 
     async def settle():
         for _ in range(400):
@@ -810,6 +810,48 @@ async def test_scheduled_sales():
     check("a card can only be taken for posting once",
           db.take_sale_card(only) and not db.take_sale_card(only))
     db.set_sale_status(sale, "cancelled", ("scheduled",))
+
+    # spacing the cards out
+    await send(private(bob, "/saleinterval 60")[0])
+    untouched = real_interval() == schedule.DEFAULT_INTERVAL == 10
+    for bad in ("1", "9999", "abc", "-5", "²"):
+        await send(private(admin, f"/saleinterval {bad}")[0])
+        untouched &= real_interval() == 10
+    await send(private(admin, "/saleinterval 25")[0])
+    check("/saleinterval sets the gap, within limits, and only for admins",
+          untouched and real_interval() == 25)
+    db.set_setting("sale_interval", "10")
+
+    waits, clock = [], [1000.0]
+    real_asyncio, real_time = schedule.asyncio, schedule.time
+
+    async def fake_sleep(seconds):
+        waits.append(round(seconds, 1))
+        clock[0] += seconds
+    sale, twin = await prepare("Gap 1", "Gap 2", "Gap 3"), await prepare("Gap 4")
+    schedule.interval, schedule._last_post[0] = real_interval, 0.0
+    schedule.asyncio = type("A", (), {"sleep": staticmethod(fake_sleep)})
+    schedule.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0])})
+    try:
+        for one in (sale, twin):
+            db.set_sale_status(one, "posting", ("scheduled",))
+            await schedule.post_sale(type("Ctx", (), {"bot": APP.bot})(), one)
+    finally:
+        schedule.asyncio, schedule.time = real_asyncio, real_time
+        schedule.interval, schedule._last_post[0] = (lambda: 0), 0.0
+    check("cards go up one interval apart, also across two sales, first at once",
+          waits == [10.0, 10.0, 10.0], str(waits))
+
+    await send(private(admin, "/schedulesale")[0])
+    for name in ("Now 1", "Now 2"):
+        await send(private_photo(admin, f"Card: {name}\nPrice: S$9"))
+    await send(private(admin, "/done")[0])
+    await send(private(admin, "now")[0])
+    unsent = not NET.sent("sendPhoto") and any("Straight away" in t for t in NET.to(ADMIN_A))
+    await send(button(admin, "sale:go"))
+    await settle()
+    check("answering 'now' posts the batch as soon as it's confirmed",
+          unsent and len(NET.sent("sendPhoto")) == 2)
 
     now = datetime.now(config.TZ)
     bare = schedule.parse_time("8pm")
