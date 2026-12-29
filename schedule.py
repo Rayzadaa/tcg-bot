@@ -250,8 +250,13 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         return WHEN
     cards = context.user_data.pop("sale_cards", None)
     when = context.user_data.pop("sale_when", None)
-    if action == "drop" or not cards or not when:
-        await query.answer("Discarded" if action == "drop" else None)
+    if not cards:
+        # a second tap: the first already scheduled or discarded it, and its
+        # message must not be overwritten with the opposite
+        await query.answer("Already done — see the message above.")
+        return ConversationHandler.END
+    if action == "drop" or not when:
+        await query.answer("Discarded")
         await query.edit_message_text("🗑 Discarded — nothing was scheduled.")
         return ConversationHandler.END
     if not await is_group_admin(context, query.from_user.id):

@@ -27,6 +27,8 @@ GUIDES = {
         "1️⃣ See a card you want? Tap <b>🛒 Claim</b> under it (or reply <b>claim</b>).\n"
         "💰 Or negotiate: tap <b>💰 Make an offer</b> (or reply <b>Offer 60</b>) — it "
         "goes privately to the admins.\n"
+        "📈 Checking the price? <b>eBay last sold</b> and <b>SNKRDUNK</b> under each "
+        "card search recent sales.\n"
         "2️⃣ First claim wins! I'll DM you the card details and what to do next.\n"
         "3️⃣ In our chat: /address (your shipping details) → /invoice "
         "(delivery + PayNow QR) → send your payment screenshot.\n"

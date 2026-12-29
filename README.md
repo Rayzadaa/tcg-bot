@@ -133,6 +133,13 @@ pays, sends proof to the seller, and the seller taps "Mark as sold". Admins can
 release a backed-out claim with `/reopen <id>`. Turn the restriction off with
 `/claimsonly off` (claims still work, members can also chat/post).
 
+**📈 Price links.** Every claim-sale card also has **eBay last sold** (sold items for
+that card and grade, newest first) and **SNKRDUNK** (its trading-card search for the
+card; sales history is on the card's page there). They're searches built from the
+Card and Grade lines, so a precise name with its number (`Charizard ex 199/165`) finds
+the right card. The bot doesn't fetch prices itself. Cards already in the topic get
+the links about a minute after the update is deployed.
+
 **Scheduled sales.** `/schedulesale` in DM: send each card as a photo with the usual
 template caption (up to 30; `/undo` drops the last), `/done`, then a time such as
 `8pm`, `tomorrow 7:30pm`, `fri 8pm` or `25/12 8pm`. The bot shows the cards with the

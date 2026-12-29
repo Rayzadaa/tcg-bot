@@ -67,6 +67,7 @@ class Recorder(BaseRequest):
         self.calls, self.mid = [], 20000
         self.unreachable = set()  # members who never pressed Start on the bot
         self.photo_errors = []    # (status, body) answers for the next sendPhotos
+        self.delay = 0            # network time, so simultaneous updates interleave
 
     async def initialize(self):
         pass
@@ -92,6 +93,8 @@ class Recorder(BaseRequest):
 
     async def do_request(self, url, method, request_data=None, read_timeout=None,
                          write_timeout=None, connect_timeout=None, pool_timeout=None):
+        if self.delay:
+            await asyncio.sleep(self.delay)
         name = url.rsplit("/", 1)[-1]
         p = dict(request_data.parameters) if request_data else {}
         self.calls.append((name, p))
@@ -814,6 +817,96 @@ async def test_scheduled_sales():
           bare.hour == 20 and timedelta(0) < bare - now <= timedelta(days=1))
 
 
+async def test_price_links():
+    section("📈 Last-sold links")
+    from urllib.parse import parse_qs, urlsplit
+
+    import trading
+
+    def links(params):
+        return {urlsplit(d).netloc: parse_qs(urlsplit(d).query)
+                for _, d in _buttons(params) if d.startswith("https://") and "t.me" not in d}
+
+    card, reply = await post_card("Card: Umbreon VMAX (Alt Art) #215/203\nPrice: S$900\n"
+                                  "Grade: PSA 10")
+    found = links(reply)
+    ebay, snkr = found.get("www.ebay.com", {}), found.get("snkrdunk.com", {})
+    check("a card posted by hand links to eBay sold items for that card and grade",
+          ebay.get("_nkw") == ["Umbreon VMAX Alt Art 215/203 PSA 10"]
+          and ebay.get("LH_Sold") == ["1"] and ebay.get("LH_Complete") == ["1"])
+    check("...and to SNKRDUNK's trading cards",
+          snkr.get("keyword") == ["Umbreon VMAX Alt Art 215/203"]
+          and snkr.get("category") == ["6"])
+    post = db.get_listing(card["id"])["message_id"]
+    await send(button(USERS[888], f"buy:{card['id']}", in_group_message=post))
+    edits = [p for p in NET.sent("editMessageText") if int(p["message_id"]) == post]
+    check("the links stay while a card is claimed", edits and len(links(edits[-1])) == 2)
+
+    context = type("Ctx", (), {"bot": APP.bot})()
+
+    def drawn(name, details="x"):
+        lid = db.add_listing(GROUP, "Admin Team", "sell", name, details, "S$5", "f", shop=1)
+        text, markup = trading.shop_post(context, db.get_listing(lid))
+        db.close_listing(lid)
+        return links({"reply_markup": markup.to_dict()})
+
+    odd = drawn('-fake "Mew" & Co? x=1 リザードン', "Grade: BGS 9.5")["www.ebay.com"]
+    check("a scheduled card has them too, and odd names can't alter the search",
+          odd["_nkw"] == ["fake Mew Co x 1 リザードン BGS 9.5"] and odd["LH_Sold"] == ["1"]
+          and set(odd) == {"_nkw", "LH_Sold", "LH_Complete", "_sop"})
+    check("a name with nothing to search for simply has no links", drawn("🔥🔥") == {})
+
+
+async def test_simultaneous():
+    """The bot handles updates in parallel; these arrive at the same instant."""
+    section("Double taps and competing admins")
+    admin, other = USERS[ADMIN_A], USERS[ADMIN_B]
+
+    async def together(*updates):
+        helpers._admin_cache["ts"] = 0
+        NET.calls.clear()
+        NET.delay = 0.005
+        try:
+            await asyncio.gather(*(APP.process_update(Update.de_json(u, APP.bot))
+                                   for u in updates))
+        finally:
+            NET.delay = 0
+
+    crowd = [person(8100 + i, f"Crowd {i}") for i in range(12)]
+    card, _ = await post_card("Card: Rush Slab\nPrice: S$50")
+    post = db.get_listing(card["id"])["message_id"]
+    await together(*(button(u, f"buy:{card['id']}", in_group_message=post) for u in crowd))
+    winner = USERS[db.get_listing(card["id"])["claimed_by"]]
+    told = [u["id"] for u in crowd if any("You claimed" in t for t in NET.to(u["id"]))]
+    check("12 claims at once: one winner, and only they are told so",
+          told == [winner["id"]])
+
+    await together(*(button(winner, f"delv:{i % 2}") for i in range(4)))
+    with db.get_conn() as conn:
+        live = conn.execute("SELECT id FROM invoices WHERE user_id = ? AND "
+                            "status != 'cancelled'", (winner["id"],)).fetchall()
+    check("tapping delivery repeatedly leaves one live invoice", len(live) == 1)
+
+    await send(private_photo(winner))
+    inv = live[0]["id"]
+    await together(button(admin, f"payok:{inv}:yes"), button(other, f"payok:{inv}:yes"),
+                   button(other, f"payok:{inv}:no"))
+    check("two admins answering one payment: it's settled once",
+          db.get_invoice(inv)["status"] in ("paid", "unpaid")
+          and len(NET.to(winner["id"])) == 1 and NET.answers().count("Already handled.") == 2)
+
+    await send(private(admin, "/schedulesale")[0])
+    await send(private_photo(admin, "Card: Double Tap\nPrice: S$5"))
+    await send(private(admin, "/done")[0])
+    await send(private(admin, "tomorrow 8pm")[0])
+    before = len(db.queued_sales())
+    await together(button(admin, "sale:go"), button(admin, "sale:go"))
+    check("double-tapping Schedule it queues one sale and never says 'discarded'",
+          len(db.queued_sales()) == before + 1
+          and not any("Discarded" in p["text"] for p in NET.sent("editMessageText")))
+    db.set_sale_status(db.queued_sales()[-1]["id"], "cancelled", ("scheduled",))
+
+
 async def test_ban_through_dispatch():
     section("Bans, end to end")
     troll = person(4242, "Troll")
@@ -910,6 +1003,8 @@ async def main():
     await test_claim_and_offer_buttons()
     await test_payment_order()
     await test_scheduled_sales()
+    await test_price_links()
+    await test_simultaneous()
     await test_ban_through_dispatch()
     await test_every_command()
 

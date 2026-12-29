@@ -20,6 +20,7 @@ from telegram.ext import (
 )
 
 import db
+import pricelinks
 import rep
 import wants
 from helpers import (
@@ -772,15 +773,15 @@ def _claimed_note(context, user, dm_ok: bool) -> str:
 
 
 async def add_claim_buttons_job(context: ContextTypes.DEFAULT_TYPE):
-    """Once, after the buttons shipped: give claim-sale cards that were already
-    in the topic their 🛒 Claim / 💰 Offer buttons."""
-    if db.get_setting("claim_buttons_added"):
+    """Once per change to the buttons: redraw the claim-sale cards already in the
+    topic, so they get the new ones too (last: the 📈 price links)."""
+    if db.get_setting("price_links_added"):
         return
     for listing in db.shop_listings(500):
-        if listing["source"] == "member" and listing["message_id"] and is_claim_sale(listing):
+        if listing["message_id"] and is_claim_sale(listing):
             await refresh_group_post(context, listing)
             await asyncio.sleep(3)  # well under Telegram's per-group edit limit
-    db.set_setting("claim_buttons_added", "1")
+    db.set_setting("price_links_added", "1")
 
 
 async def claim_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1033,6 +1034,15 @@ def is_claim_sale(listing) -> bool:
     return is_shop_listing(listing) and listing["kind"] == "sell"
 
 
+def price_link_rows(listing) -> list:
+    """📈 what the card last sold for elsewhere — nothing if its name has no words."""
+    ebay, snkr = pricelinks.ebay_sold_url(listing), pricelinks.snkrdunk_url(listing)
+    if not (ebay and snkr):
+        return []
+    return [[InlineKeyboardButton("📈 eBay last sold", url=ebay),
+             InlineKeyboardButton("📈 SNKRDUNK", url=snkr)]]
+
+
 def shop_post(context, listing):
     """Text + buttons for a claim-sale card the bot posted itself (a scheduled
     sale), for its current state. The buttons sit on the card's own post."""
@@ -1060,12 +1070,13 @@ def member_reply(context, listing, saved_hint=None):
             rows = [[InlineKeyboardButton("🛒 Claim", callback_data=f"buy:{lid}"),
                      InlineKeyboardButton("💰 Make an offer",
                                           url=start_link(context, f"offer_{lid}"))],
-                    sold_button]
+                    *price_link_rows(listing), sold_button]
             return text, InlineKeyboardMarkup(rows)
         if listing["status"] == "claimed":
             who = esc(listing["claimed_by_name"] or "a member")
             return (f"🔒 <b>#{lid} {esc(listing['card'])}</b> — claimed by {who}, "
-                    f"pending payment", InlineKeyboardMarkup([sold_button]))
+                    f"pending payment",
+                    InlineKeyboardMarkup([*price_link_rows(listing), sold_button]))
         return (f"✅ <b>SOLD / CLOSED</b> — listing #{lid} ({esc(listing['card'])})",
                 None)
     if saved_hint:

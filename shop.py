@@ -421,8 +421,8 @@ async def delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"nothing more to pay.", show_alert=True,
         )
         return
-    await query.answer(f"{name} selected")
-
+    # no waiting on Telegram between that check and saving the new invoice: a
+    # double tap would slip in and leave two live invoices for the same cards
     if existing:  # replace any previous unpaid invoice with a fresh one
         db.set_invoice_status(existing["id"], "cancelled", only_from=("unpaid",))
 
@@ -432,6 +432,7 @@ async def delivery_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     inv_id = db.add_invoice(user.id, display_name(user), ids, subtotal, name, fee, total)
     invoice = db.get_invoice(inv_id)
     ref = invoice_no(inv_id)
+    await query.answer(f"{name} selected")
 
     try:
         await query.edit_message_text(
